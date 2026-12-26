@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: Apache-2.0
+# Build environment for the NVDLA open-source tools (amd64 because the
+# prebuilt nvdla_compiler is an x86-64 Linux binary).
+#   docker build --platform linux/amd64 -t edge-npu-fpga/nvdla-tools -f docker/Dockerfile.nvdla docker
+FROM --platform=linux/amd64 ubuntu:20.04
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential cpp perl libyaml-perl libcapture-tiny-perl libxml-simple-perl \
+      libio-tee-perl python3 python3-pip python3-numpy git ca-certificates file \
+      default-jre-headless libprotobuf-dev protobuf-compiler \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /work

@@ -1,0 +1,10 @@
+# Python packages for the model / packing / co-simulation tools (project venv: .venv).
+# X-HEEP's own generators use a separate venv with its pinned FuseSoC fork
+# (third_party/x-heep/.venv, from third_party/x-heep/util/python-requirements.txt).
+numpy>=1.26
+protobuf>=4.25
+opencv-python-headless>=4.9,<5
+flatbuffers>=23.5
+hjson>=3.1
+mako>=1.3
+pyyaml>=6.0

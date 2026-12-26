@@ -1,0 +1,13 @@
+diff --git a/util/waiver-gen.py b/util/waiver-gen.py
+index 3f85842..317c521 100644
+--- a/util/waiver-gen.py
++++ b/util/waiver-gen.py
+@@ -18,7 +18,7 @@ def get_verilator_major_version():
+             ["verilator", "--version"], capture_output=True, text=True, check=True
+         )
+         output = result.stdout
+-        match = re.search(r"rev v(\d+)\.\d+", output)
++        match = re.search(r"rev v(\d+)\.\d+", output) or re.search(r"^Verilator (\d+)\.\d+", output)
+ 
+         if not match:
+             print(

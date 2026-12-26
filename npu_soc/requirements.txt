@@ -1,0 +1,6 @@
+# model conversion, frame preparation and the UART host tool (build/npu_venv, Python 3.12)
+ai-edge-litert==2.5.0
+litert-quantizer==0.13.0
+numpy==2.5.5
+opencv-python-headless==5.1.0.95
+pyserial

@@ -1,0 +1,3 @@
+// SPDX-License-Identifier: Apache-2.0
+`verilator_config
+public_flat_rd -module "VexRiscv" -var "memory_to_writeBack_PC"
