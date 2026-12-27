@@ -1,0 +1,422 @@
+Changes to QEMU 11.1.4 for npu_soc/os, applied by build_qemu.sh. Every file keeps its own licence: GPL-2.0-or-later, accel/tcg/cputlb.c
+LGPL-2.1-or-later, accel/tcg/tcg-accel-ops-rr.c and tcg-accel-ops-icount.c MIT.
+- accel/tcg, include/exec/icount.h: hooks for icount-model.c, a time of its own for each processor
+- plugins, include/plugins, include/qemu/plugin-memory.h: plugins can lengthen an instruction, see what a device reads and writes, and get the attributes of a page
+- hw/arm: the ZCU102 gets npu0=, npu1= (hw/misc/npu_cop_dev.c) and rpu=on; each Cortex-R5 gets its own tightly coupled memory
+- hw/timer/cadence_ttc.c: the clock of the ZCU102; it also works when another processor's time is behind
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -1587,6 +1587,8 @@
+ 
+     full = &cpu->neg.tlb.d[mmu_idx].fulltlb[index];
+     data->phys_addr = full->phys_addr | (addr & ~TARGET_PAGE_MASK);
++    data->arm_attrs = full->extra.arm.pte_attrs;
++    data->page_bits = full->lg_page_size;
+ 
+     /* We must have an iotlb entry for MMIO */
+     if (full->slow_flags[access_type] & TLB_MMIO) {
+--- a/accel/tcg/icount-common.c
++++ b/accel/tcg/icount-common.c
+@@ -88,6 +88,10 @@
+ 
+     qatomic_set(&timers_state.qemu_icount,
+                 timers_state.qemu_icount + executed);
++    if (icount_model) {
++        qatomic_set(&timers_state.qemu_icount_bias, timers_state.qemu_icount_bias
++                    + icount_model_advance(cpu, executed));
++    }
+ }
+ 
+ /*
+@@ -123,6 +127,9 @@
+ static int64_t icount_get_locked(void)
+ {
+     int64_t icount = icount_get_raw_locked();
++    if (icount_model) {
++        return qatomic_read(&timers_state.qemu_icount_bias);
++    }
+     return qatomic_read(&timers_state.qemu_icount_bias) + icount_to_ns(icount);
+ }
+ 
+--- a/accel/tcg/meson.build
++++ b/accel/tcg/meson.build
+@@ -30,6 +30,7 @@
+ system_ss.add(files(
+   'cputlb.c',
+   'icount-common.c',
++  'icount-model.c',
+   'monitor.c',
+   'tcg-accel-ops.c',
+   'tcg-accel-ops-icount.c',
+--- a/accel/tcg/tcg-accel-ops-icount.c
++++ b/accel/tcg/tcg-accel-ops-icount.c
+@@ -116,7 +116,8 @@
+ 
+     replay_mutex_lock();
+ 
+-    cpu->icount_budget = MIN(icount_get_limit(), cpu_budget);
++    cpu->icount_budget = icount_model ? icount_model_budget(cpu)
++                                      : MIN(icount_get_limit(), cpu_budget);
+     insns_left = MIN(0xffff, cpu->icount_budget);
+     cpu->neg.icount_decr.u16.low = insns_left;
+     cpu->icount_extra = cpu->icount_budget - insns_left;
+@@ -151,6 +152,9 @@
+ {
+     int old_mask = cpu->interrupt_request;
+ 
++    if (icount_model) {
++        icount_model_wake(cpu);
++    }
+     tcg_handle_interrupt(cpu, mask);
+     if (qemu_cpu_is_self(cpu) &&
+         !cpu->neg.can_do_io
+--- a/accel/tcg/tcg-accel-ops-rr.c
++++ b/accel/tcg/tcg-accel-ops-rr.c
+@@ -225,6 +225,18 @@
+             qatomic_set(&cpu->exit_request, false);
+         }
+ 
++        if (icount_model && all_cpu_threads_idle() && icount_model_sleep()) {
++            /* The processors sleep: only the timers have to run. */
++            bql_unlock();
++            sched_yield();
++            replay_mutex_lock();
++            bql_lock();
++            icount_handle_deadline();
++            replay_mutex_unlock();
++            icount_model_next();
++            continue;
++        }
++
+         if (icount_enabled() && all_cpu_threads_idle()) {
+             /*
+              * When all cpus are sleeping (e.g in WFI), to avoid a deadlock
+@@ -235,6 +247,12 @@
+ 
+         rr_wait_io_event();
+         rr_deal_with_unplugged_cpus();
++        if (icount_model) {
++            cpu = icount_model_next();
++            if (cpu) {
++                qatomic_set(&cpu->exit_request, false);
++            }
++        }
+ 
+         bql_unlock();
+         replay_mutex_lock();
+@@ -256,6 +274,10 @@
+ 
+         replay_mutex_unlock();
+ 
++        if (icount_model && !cpu) {
++            continue;                   /* all are idle */
++        }
++
+         if (!cpu) {
+             cpu = first_cpu;
+         }
+@@ -305,6 +327,9 @@
+                 break;
+             }
+ 
++            if (icount_model) {
++                break;
++            }
+             cpu = CPU_NEXT(cpu);
+         } /* while (cpu && !cpu->exit_request).. */
+ 
+--- a/include/exec/icount.h
++++ b/include/exec/icount.h
+@@ -46,6 +46,17 @@
+ /* get raw icount value */
+ int64_t icount_get_raw(void);
+ 
++/* A time per processor, with stalls: see icount-model.c. */
++extern bool icount_model;
++extern void (*icount_model_dma)(uint64_t address, uint32_t bytes, bool write);
++void icount_model_speed(unsigned cpu, uint32_t ps);
++void icount_model_stall(CPUState *cpu, uint32_t ps);
++void icount_model_wake(CPUState *cpu);
++int64_t icount_model_advance(CPUState *cpu, int64_t executed);
++int64_t icount_model_budget(CPUState *cpu);
++CPUState *icount_model_next(void);
++bool icount_model_sleep(void);
++
+ /* return the virtual CPU time in ns, based on the instruction counter. */
+ int64_t icount_get(void);
+ /*
+--- a/include/plugins/qemu-plugin.h
++++ b/include/plugins/qemu-plugin.h
+@@ -733,7 +733,39 @@
+  */
+ QEMU_PLUGIN_API
+ uint64_t qemu_plugin_hwaddr_phys_addr(const struct qemu_plugin_hwaddr *haddr);
++
++/**
++ * qemu_plugin_hwaddr_arm_attrs() - ARM: attributes of the page, in the format of MAIR_EL1
++ * @haddr: address handle from qemu_plugin_get_hwaddr()
++ */
++QEMU_PLUGIN_API
++uint8_t qemu_plugin_hwaddr_arm_attrs(const struct qemu_plugin_hwaddr *haddr);
++
++/**
++ * qemu_plugin_hwaddr_page_bits() - log2 of the size of the page or block that maps the address
++ * @haddr: address handle from qemu_plugin_get_hwaddr()
++ */
++QEMU_PLUGIN_API
++uint8_t qemu_plugin_hwaddr_page_bits(const struct qemu_plugin_hwaddr *haddr);
++
++/**
++ * qemu_plugin_time_speed() - with -icount: every vCPU has its own time, in which an instruction takes @ps_per_insn
++ */
++QEMU_PLUGIN_API
++void qemu_plugin_time_speed(unsigned int vcpu, uint32_t ps_per_insn);
+ 
++/**
++ * qemu_plugin_time_stall() - the current instruction takes @ps longer
++ */
++QEMU_PLUGIN_API
++void qemu_plugin_time_stall(uint32_t ps);
++
++/**
++ * qemu_plugin_time_dma_cb() - @cb is called when a device has read or written RAM
++ */
++QEMU_PLUGIN_API
++void qemu_plugin_time_dma_cb(void (*cb)(uint64_t address, uint32_t bytes, bool write));
++
+ /*
+  * Returns a string representing the device. The string is valid for
+  * the lifetime of the plugin.
+--- a/include/qemu/plugin-memory.h
++++ b/include/qemu/plugin-memory.h
+@@ -16,6 +16,7 @@
+     bool is_store;
+     hwaddr phys_addr;
+     MemoryRegion *mr;
++    uint8_t arm_attrs, page_bits;
+ };
+ 
+ /**
+--- a/plugins/api-system.c
++++ b/plugins/api-system.c
+@@ -14,6 +14,7 @@
+ #include "qemu/main-loop.h"
+ #include "qapi/error.h"
+ #include "migration/blocker.h"
++#include "exec/icount.h"
+ #include "hw/core/boards.h"
+ #include "qemu/plugin-memory.h"
+ #include "qemu/plugin.h"
+@@ -80,6 +81,16 @@
+     return 0;
+ }
+ 
++uint8_t qemu_plugin_hwaddr_arm_attrs(const struct qemu_plugin_hwaddr *haddr)
++{
++    return haddr->arm_attrs;
++}
++
++uint8_t qemu_plugin_hwaddr_page_bits(const struct qemu_plugin_hwaddr *haddr)
++{
++    return haddr->page_bits;
++}
++
+ const char *qemu_plugin_hwaddr_device_name(const struct qemu_plugin_hwaddr *h)
+ {
+     if (h && h->is_io) {
+@@ -97,6 +108,24 @@
+ }
+ 
+ /*
++ * Time per processor (icount-model.c)
++ */
++void qemu_plugin_time_speed(unsigned int vcpu, uint32_t ps_per_insn)
++{
++    icount_model_speed(vcpu, ps_per_insn);
++}
++
++void qemu_plugin_time_stall(uint32_t ps)
++{
++    icount_model_stall(current_cpu, ps);
++}
++
++void qemu_plugin_time_dma_cb(void (*cb)(uint64_t address, uint32_t bytes, bool write))
++{
++    icount_model_dma = cb;
++}
++
++/*
+  * Time control
+  */
+ static bool has_control;
+--- a/hw/arm/xlnx-zcu102.c
++++ b/hw/arm/xlnx-zcu102.c
+@@ -34,8 +34,10 @@
+ 
+     bool secure;
+     bool virt;
++    bool rpu;
+ 
+     CanBusState *canbus[XLNX_ZYNQMP_NUM_CAN];
++    char *npu[2];
+ 
+     struct arm_boot_info binfo;
+ };
+@@ -70,6 +72,60 @@
+     XlnxZCU102 *s = ZCU102_MACHINE(obj);
+ 
+     s->virt = value;
++}
++
++static char *zcu102_get_npu0(Object *obj, Error **errp)
++{
++    return g_strdup(ZCU102_MACHINE(obj)->npu[0]);
++}
++
++static void zcu102_set_npu0(Object *obj, const char *value, Error **errp)
++{
++    ZCU102_MACHINE(obj)->npu[0] = g_strdup(value);
++}
++
++static char *zcu102_get_npu1(Object *obj, Error **errp)
++{
++    return g_strdup(ZCU102_MACHINE(obj)->npu[1]);
++}
++
++static void zcu102_set_npu1(Object *obj, const char *value, Error **errp)
++{
++    ZCU102_MACHINE(obj)->npu[1] = g_strdup(value);
++}
++
++static bool zcu102_get_rpu(Object *obj, Error **errp)
++{
++    return ZCU102_MACHINE(obj)->rpu;
++}
++
++static void zcu102_set_rpu(Object *obj, bool value, Error **errp)
++{
++    ZCU102_MACHINE(obj)->rpu = value;
++}
++
++/* Coprocessors in the programmable logic: npu_cop_dev.c */
++static void zcu102_create_npus(XlnxZCU102 *s, MachineState *machine)
++{
++    int i;
++
++    for (i = 0; i < ARRAY_SIZE(s->npu); i++) {
++        const int spi = 89 + i;       /* pl_ps_irq0[i] */
++        bool rpu = machine->smp.cpus > XLNX_ZYNQMP_NUM_APU_CPUS;
++        DeviceState *npu;
++
++        if (!s->npu[i]) {
++            continue;
++        }
++        npu = qdev_new("npu-cop");
++        qdev_prop_set_string(npu, "rtl", s->npu[i]);
++        object_property_set_link(OBJECT(npu), "dram", OBJECT(machine->ram), &error_fatal);
++        sysbus_realize_and_unref(SYS_BUS_DEVICE(npu), &error_fatal);
++        sysbus_mmio_map(SYS_BUS_DEVICE(npu), 0, 0xa0000000 + i * 0x10000);
++        sysbus_connect_irq(SYS_BUS_DEVICE(npu), 0,
++                           rpu ? qdev_get_gpio_in(DEVICE(&s->soc.splitter[spi]), 0)
++                               : qdev_get_gpio_in(DEVICE(&s->soc.gic), spi));
++    }
+ }
+ 
+ static void zcu102_modify_dtb(const struct arm_boot_info *binfo, void *fdt)
+@@ -239,6 +295,8 @@
+         sysbus_connect_irq(SYS_BUS_DEVICE(&s->soc.qspi), i + 1, cs_line);
+     }
+ 
++    zcu102_create_npus(s, machine);
++
+     /* TODO create and connect IDE devices for ide_drive_get() */
+ 
+     s->binfo.ram_size = ram_size;
+@@ -246,6 +304,9 @@
+     s->binfo.modify_dtb = zcu102_modify_dtb;
+     s->binfo.psci_conduit = QEMU_PSCI_CONDUIT_SMC;
+     arm_load_kernel(s->soc.boot_cpu_ptr, machine, &s->binfo);
++    if (s->rpu && machine->smp.cpus > XLNX_ZYNQMP_NUM_APU_CPUS) {      /* the first Cortex-R5 starts too, as if a boot loader had started it */
++        CPU(&s->soc.rpu_cpu[0])->start_powered_off = false;
++    }
+ }
+ 
+ static void xlnx_zcu102_machine_instance_init(Object *obj)
+@@ -283,6 +344,9 @@
+     mc->auto_create_sdcard = true;
+ 
+     machine_add_audiodev_property(mc);
++    object_class_property_add_str(oc, "npu0", zcu102_get_npu0, zcu102_set_npu0);
++    object_class_property_add_str(oc, "npu1", zcu102_get_npu1, zcu102_set_npu1);
++    object_class_property_add_bool(oc, "rpu", zcu102_get_rpu, zcu102_set_rpu);
+     object_class_property_add_bool(oc, "secure", zcu102_get_secure,
+                                    zcu102_set_secure);
+     object_class_property_set_description(oc, "secure",
+--- a/hw/arm/xlnx-zynqmp.c
++++ b/hw/arm/xlnx-zynqmp.c
+@@ -234,6 +234,7 @@
+ 
+     for (i = 0; i < num_rpus; i++) {
+         const char *name;
++        MemoryRegion *view = g_new(MemoryRegion, 1), *all = g_new(MemoryRegion, 1), *tcm = g_new(MemoryRegion, 1);
+ 
+         object_initialize_child(OBJECT(&s->rpu_cluster), "rpu-cpu[*]",
+                                 &s->rpu_cpu[i],
+@@ -250,6 +251,14 @@
+             s->boot_cpu_ptr = &s->rpu_cpu[i];
+         }
+ 
++        /* npu_cop: each Cortex-R5 has its own tightly coupled memory at 0 .. 0x3ffff, where the others see DRAM */
++        memory_region_init(view, OBJECT(&s->rpu_cpu[i]), "rpu-view", UINT64_MAX);
++        memory_region_init_alias(all, OBJECT(&s->rpu_cpu[i]), "rpu-system", get_system_memory(), 0, UINT64_MAX);
++        memory_region_init_ram(tcm, NULL, i ? "rpu1-tcm" : "rpu0-tcm", 0x40000, &error_fatal);
++        memory_region_add_subregion(view, 0, all);
++        memory_region_add_subregion_overlap(view, 0, tcm, 1);
++        object_property_set_link(OBJECT(&s->rpu_cpu[i]), "memory", OBJECT(view), &error_abort);
++
+         object_property_set_bool(OBJECT(&s->rpu_cpu[i]), "reset-hivecs", true,
+                                  &error_abort);
+         if (!qdev_realize(DEVICE(&s->rpu_cpu[i]), NULL, errp)) {
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -6,6 +6,7 @@
+ system_ss.add(when: 'CONFIG_PCI_TESTDEV', if_true: files('pci-testdev.c'))
+ system_ss.add(when: 'CONFIG_IOMMU_TESTDEV', if_true: files('iommu-testdev.c'))
+ system_ss.add(when: 'CONFIG_UNIMP', if_true: files('unimp.c'))
++system_ss.add(when: 'CONFIG_XLNX_ZYNQMP_ARM', if_true: files('npu_cop_dev.c'))
+ system_ss.add(when: 'CONFIG_EMPTY_SLOT', if_true: files('empty_slot.c'))
+ system_ss.add(when: 'CONFIG_LED', if_true: files('led.c'))
+ system_ss.add(when: 'CONFIG_PVPANIC_COMMON', if_true: files('pvpanic.c'))
+--- a/hw/timer/cadence_ttc.c
++++ b/hw/timer/cadence_ttc.c
+@@ -149,7 +149,7 @@
+     event_interval = (event_interval < 0) ? -event_interval : event_interval;
+ 
+     timer_mod(s->timer, s->cpu_time +
+-                cadence_timer_get_ns(s, event_interval));
++                cadence_timer_get_ns(s, event_interval) + 1);     /* rounded down it could be now, for ever */
+ }
+ 
+ static void cadence_timer_sync(CadenceTimerState *s)
+@@ -163,7 +163,11 @@
+     s->cpu_time = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+     DB_PRINT("cpu time: %lld ns\n", (long long)old_time);
+ 
+-    if (!s->cpu_time_valid || old_time == s->cpu_time) {
++    if (s->cpu_time_valid && s->cpu_time <= old_time) {     /* icount-model.c: another processor may be behind */
++        s->cpu_time = old_time;
++        return;
++    }
++    if (!s->cpu_time_valid) {
+         s->cpu_time_valid = 1;
+         return;
+     }
+@@ -396,7 +400,7 @@
+     int i;
+ 
+     for (i = 0; i < 3; ++i) {
+-        cadence_timer_init(133000000, &s->timer[i]);
++        cadence_timer_init(100000000, &s->timer[i]);      /* LPD_LSBUS_CLK of the ZCU102 */
+         sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->timer[i].irq);
+     }
+ }

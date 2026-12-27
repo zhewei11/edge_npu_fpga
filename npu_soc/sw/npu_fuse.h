@@ -780,6 +780,20 @@ static void signature(void) {
   }
 }
 void npu_replay(uint64_t *memory, uint32_t n) { npu_sync(), kept_.p = memory, kept_.size = memory ? n & ~7u : 0, kept_.used = 0, kept_.state = KEEP_OFF; }
+uint32_t npu_record(uint64_t *memory, uint32_t n) {
+  static struct kept saved;
+  uint32_t used = 0;
+  if (memory) {
+    npu_fuse(0), npu_sync(), saved = kept_;
+    kept_ = (struct kept){memory, n & ~7u, 0, KEPT_HEAD, n < KEPT_HEAD ? KEEP_FULL : KEEP_ON};
+    if (kept_.state == KEEP_ON) memory[3] = 0;
+    return 0;
+  }
+  flush();
+  if (kept_.state == KEEP_ON && !failed) used = kept_.at;
+  return kept_ = saved, used;
+}
+int npu_repeat(const uint64_t *memory) { return npu_sync() ? -1 : send_kept(memory, 1); }
 static void empty_queue(void) { nq_ = nt_ = n_tables = n_slopes = 0; }
 static void drop_queue(void) { empty_queue(), running = 0, kept_.state = KEEP_OFF; }     /* npu_recover() */
 static int replay(void) {                                /* 1: done */
@@ -787,13 +801,7 @@ static int replay(void) {                                /* 1: done */
   flush(), signature();
   while (at < kept_.used && (kept_.p[at] != sum_[0] || kept_.p[at + 1] != sum_[1])) at += (uint32_t)kept_.p[at + 2];
   if (at < kept_.used) {
-    uint32_t l = at + KEPT_HEAD;
-    for (uint32_t i = 0; i < kept_.p[at + 3] && !failed; i++) {
-      uint32_t cycles = 0;
-      const uint32_t n = (uint32_t)kept_.p[l];
-      if (cop_run(kept_.p + l + 8, n, &cycles)) failed = 1;
-      npu_busy_cycles += cycles, npu_lists++, l += 8 + (n + 7 & ~7u);
-    }
+    send_kept(kept_.p + at, 0);
     return npu_fuse_stats.replayed++, empty_queue(), 1;
   }
   kept_.state = kept_.used + KEPT_HEAD <= kept_.size ? KEEP_ON : KEEP_FULL, kept_.at = kept_.used + KEPT_HEAD;

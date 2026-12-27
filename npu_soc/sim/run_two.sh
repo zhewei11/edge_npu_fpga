@@ -15,7 +15,7 @@ engine() { (                                             # <prefix> <size>
   verilator --cc -O3 --x-assign fast -Wno-fatal -Wno-WIDTH --prefix "$1" -Mdir "$B/$1" --top npu_cop "${COP_RTL[@]}" && make -s -j "${BUILD_JOBS:-4}" -C "$B/$1" -f "$1.mk" OPT_FAST="-O3" "lib$1.a" libverilated.a ); }
 record() {
   ( export $BIG; "$S/run_cop.sh" "$vision" && . "$S/cop_config.sh" && COP_RECORD=$B/$v.rec COP_FRAMES=2 "$O/bench_cop/$COP_TAG/$v/bench" > "$B/$v.txt" ) || return 1
-  ( export $SMALL HOPS=70; "$S/run_stream.sh" "$control" "$f" && . "$S/cop_config.sh" && COP_RECORD=$B/$c.rec "$O/stream/$COP_TAG/stream_test" "$O/stream/$c/net.stream" "${control%.tflite}.in" "$O/stream/$c/reference.bin" "$f" > "$B/$c.txt" ) || return 1
+  ( export $SMALL HOPS=70; "$S/run_stream.sh" "$control" "$f" && . "$S/cop_config.sh" && LISTS=0 COP_RECORD=$B/$c.rec "$O/stream/$COP_TAG/stream_test" "$O/stream/$c/net.stream" "${control%.tflite}.in" "$O/stream/$c/reference.bin" "$f" > "$B/$c.txt" ) || return 1
 }
 if [ -z "${KEEP:-}" ]; then
   engine Vbig "$BIG" > "$B/big.log" 2>&1 & a=$!; engine Vsmall "$SMALL" > "$B/small.log" 2>&1 & b=$!

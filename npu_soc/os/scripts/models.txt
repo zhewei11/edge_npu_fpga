@@ -1,0 +1,17 @@
+# compare.py: model, frames (the first two are not measured), and the only size of the NPU if not all
+kws_ds_cnn 6
+ecg_cnn_int8 6
+ecg_unet_int8 5
+ecg_lstm_int8 3 8x8
+person_detect 5
+tcn_seq256 5
+transformer_seq128 4
+hand_landmark_lite_int8 4
+palm_detection_lite_int8 4
+mobilenet_v3_small_224 3
+tf2_mobilenet_v2_1.0_224_ptq 3
+unet_nearest_96 4
+keras_post_training_unet_mv2_128_quant 3
+vit_tiny_96 3
+yolov8n_320 3
+tfhub_tf2_resnet_50_imagenet_ptq 3

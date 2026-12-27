@@ -19,6 +19,8 @@
 #              STEPS="npu toolchain zoo survey" scripts/fetch_deps.sh, or `make npu-deps`
 #   zoo        public models npu_soc/ is tested with (build/npu/zoo, SHA-256 checked, 62 MB)
 #   survey     larger pretrained models for `make npu-public` and survey.py (build/npu/survey, SHA-256 checked, 52 MB)
+#   os         for npu_soc/os (Linux and FreeRTOS with the NPU, on a simulated ZCU102), not in the default list: FreeRTOS kernel, QEMU, Linux,
+#              xPack GCC for the Cortex-A53 and the Cortex-R5 (SHA-256 checked, 0.7 GB); `make os-deps`
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 TP=$ROOT/third_party
@@ -28,7 +30,10 @@ PYTHON=${PYTHON:-python3}
 XHEEP_URL=https://github.com/x-heep/x-heep.git;    XHEEP_REV=ba927f130f7a43f401141974a4b21bba51cf11cb
 NVHW_URL=https://github.com/nvdla/hw.git;          NVHW_REV=1a65f1f5b48268accaa47c95f95c2601918be095
 NVSW_URL=https://github.com/nvdla/sw.git;          NVSW_REV=79538ba1b52b040a4a4645f630e457fa01839e90
-XPACK_VER=15.2.0-1
+XPACK_VER=15.2.0-1; XPACK_ARM_VER=14.2.1-1.1
+FREERTOS_REV=89592801dd8b73329a7583719b7e3567b50910e5                          # V11.3.3
+QEMU_VER=11.1.4;  QEMU_SHA=2ec793f6eb71425797906837e05f7539df2ba580810d5bcfcbb06f2dc9b07458
+LINUX_VER=6.18.71; LINUX_SHA=d11c81147c62c5e79497a5b21c53e157cc76ffca768b677f52d8433664896536
 # npu_soc: <dir under third_party> <repo> <commit>
 NPU_REPOS="litex/migen                               m-labs/migen                                 e19524c963a8342952840983047557707fbe0b6a
 litex/litex                               enjoy-digital/litex                          0795032fce382837c6c8b27ab08e0ea2bf26ecea
@@ -117,15 +122,16 @@ if has venv; then
   log "x-heep/.venv: fusesoc $("$TP/x-heep/.venv/bin/fusesoc" --version 2>/dev/null | tail -1)"
 fi
 
-if has toolchain; then
+fetch_xpack() {   # <target, e.g. riscv-none-elf> <version>
+  local plat tc url dl want got
   case "$(uname -s)-$(uname -m)" in
     Darwin-arm64) plat=darwin-arm64 ;; Darwin-x86_64) plat=darwin-x64 ;;
     Linux-x86_64) plat=linux-x64 ;;    Linux-aarch64) plat=linux-arm64 ;;
-    *) echo "no xPack RISC-V toolchain for $(uname -s)-$(uname -m)"; exit 1 ;;
+    *) echo "no xPack toolchain for $(uname -s)-$(uname -m)"; exit 1 ;;
   esac
-  tc=$ROOT/toolchain/xpack-riscv-none-elf-gcc-$XPACK_VER
-  if [ ! -x "$tc/bin/riscv-none-elf-gcc" ]; then
-    url=https://github.com/xpack-dev-tools/riscv-none-elf-gcc-xpack/releases/download/v$XPACK_VER/xpack-riscv-none-elf-gcc-$XPACK_VER-$plat.tar.gz
+  tc=$ROOT/toolchain/xpack-$1-gcc-$2
+  if [ ! -x "$tc/bin/$1-gcc" ]; then
+    url=https://github.com/xpack-dev-tools/$1-gcc-xpack/releases/download/v$2/xpack-$1-gcc-$2-$plat.tar.gz
     dl=$(mktemp -d)
     log "downloading $(basename "$url")"
     curl -fsSL -o "$dl/tc.tgz" "$url"
@@ -136,8 +142,9 @@ if has toolchain; then
     mkdir -p "$ROOT/toolchain" && tar -xzf "$dl/tc.tgz" -C "$ROOT/toolchain" && rm -rf "$dl"
     [ "$(uname -s)" = Darwin ] && xattr -dr com.apple.quarantine "$tc" 2>/dev/null || true
   fi
-  log "toolchain: $("$tc/bin/riscv-none-elf-gcc" --version | head -1)"
-fi
+  log "toolchain: $("$tc/bin/$1-gcc" --version | head -1)"
+}
+if has toolchain; then fetch_xpack riscv-none-elf "$XPACK_VER"; fi
 
 if has docker; then
   if [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ] && [ -n "${NVDLA_NATIVE:-}" ]; then
@@ -225,6 +232,22 @@ fetch_models() {   # <dir under build/npu> <list>
   done <<< "$2"
   log "$1: $(wc -l <<< "$2" | tr -d ' ') files in build/npu/$1"
 }
+fetch_file() {     # <file> <SHA-256> <URL>
+  if [ ! -f "$1" ] || [ "$(sha256 "$1")" != "$2" ]; then
+    mkdir -p "$(dirname "$1")"; log "downloading $(basename "$1")"
+    curl -fsSL -o "$1.part" "$3"
+    [ "$(sha256 "$1.part")" = "$2" ] || { echo "SHA-256 mismatch for $3 (left at $1.part)"; exit 1; }
+    mv "$1.part" "$1"
+  fi
+}
+if has os; then
+  fetch_repo FreeRTOS-Kernel https://github.com/FreeRTOS/FreeRTOS-Kernel.git "$FREERTOS_REV"
+  fetch_xpack aarch64-none-elf "$XPACK_ARM_VER"; fetch_xpack arm-none-eabi "$XPACK_ARM_VER"
+  fetch_file "$ROOT/build/os/dl/linux-$LINUX_VER.tar.xz" "$LINUX_SHA" "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$LINUX_VER.tar.xz"
+  fetch_file "$ROOT/build/os/dl/qemu-$QEMU_VER.tar.xz" "$QEMU_SHA" "https://download.qemu.org/qemu-$QEMU_VER.tar.xz"
+  if [ ! -d "$TP/qemu-$QEMU_VER" ]; then log "unpacking QEMU"; mkdir -p "$TP/qemu.part"; tar xJf "$ROOT/build/os/dl/qemu-$QEMU_VER.tar.xz" -C "$TP/qemu.part"; mv "$TP/qemu.part/qemu-$QEMU_VER" "$TP/"; rmdir "$TP/qemu.part"; fi
+  log "QEMU $QEMU_VER, Linux $LINUX_VER (patches: npu_soc/os/build_*.sh)"
+fi
 if has zoo; then fetch_models zoo "$ZOO"; fi
 if has survey; then fetch_models survey "$SURVEY"; fi
 log "done"

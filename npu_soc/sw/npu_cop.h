@@ -40,6 +40,24 @@ int cop_map(const void *p, uint32_t *region, uint64_t *offset);                 
 /* Run a list: doorbell, wait for the interrupt. 0, or not 0 if it ended with an error or did not end in time; in that case the NPU must be idle again
  * when this returns: abort (COP_STATUS bit 0), wait until it is no longer busy, or reset it. */
 int cop_run(const uint64_t *list, uint32_t words, uint32_t *cycles);
+/* A host whose data cache the NPU does not see: there cop_run() writes back and invalidates all memory that the list names. For lists that are repeated
+ * (stream.c) that is more than necessary, so with -DCOP_NOT_COHERENT it also has: cop_send(), the same without looking after the cache;
+ * cop_clean(): the host has written these bytes, the NPU may use them now; cop_drop(): the NPU may have written these bytes, the host may use them now. */
+#ifdef COP_NOT_COHERENT
+int cop_send(const uint64_t *list, uint32_t words, uint32_t *cycles);
+void cop_clean(const void *p, uint32_t n);
+void cop_drop(const void *p, uint32_t n);
+#else
+#define cop_send cop_run
+static inline void cop_clean(const void *p, uint32_t n) { (void)p, (void)n; }
+static inline void cop_drop(const void *p, uint32_t n) { (void)p, (void)n; }
+#endif
+
+/* Everything computed between npu_record(memory, n) and npu_record(0, 0) is also kept as command lists in memory: n words, aligned to 64 bytes, within
+ * the NPU's reach. The second call returns how many words that took; 0: it cannot be repeated (no room, an error, or the host had to compute a part).
+ * npu_repeat() computes the same operators with the same addresses again; the host does not plan anything. It uses cop_send(). */
+uint32_t npu_record(uint64_t *memory, uint32_t n);
+int npu_repeat(const uint64_t *memory);
 #ifdef __cplusplus
 }
 #endif

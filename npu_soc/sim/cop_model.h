@@ -40,6 +40,9 @@ struct CopModel {
   enum { AW_FIRST, AW_WITH_W, W_ANY } order = AW_FIRST;      // what the memory accepts: data after its address; an address only when there is data; anything
   uint64_t stuck = 0, fail_at = ~0ull, failures = 0;         // the word (read or written) that gets an error as its answer
   int attr = 0x23;                                 // AxPROT, AxCACHE expected
+  uint8_t* dram = nullptr;                         // os/qemu: the DRAM is an array of dram_size bytes that starts at address 0
+  uint64_t dram_size = 0;
+  void (*touched)(uint64_t a, uint32_t n, int write) = nullptr;                          // called for every word
   std::deque<std::pair<uint64_t, int>> bq;
   int cur = -1, last_id = 0;                       // ID on the read channel
   struct Held { bool on = false; uint64_t a = 0, rest = 0; } held_ar, held_aw, held_w;            // requests that were not accepted yet
@@ -69,8 +72,9 @@ struct CopModel {
     const auto any = [&](const int* t) { return t[rng() & 3]; };
     speed = {any(p), any(p), any(p), any(p), any(l), any(l)};
   }
+  uint8_t* at(uint64_t a) const { return dram ? dram + a : reinterpret_cast<uint8_t*>(a); }
   bool bad(uint64_t a) {                           // once per word
-    if (a >= bad_lo && a < bad_hi) return true;
+    if ((a >= bad_lo && a < bad_hi) || (dram && a + BUS > dram_size)) return true;
     if (beats_r + beats_w < fail_at) return false;
     return fail_at = ~0ull, failures++, true;
   }
@@ -95,7 +99,7 @@ struct CopModel {
       const Burst& b = rq[cur].front();
       const bool error = bad(b.a);
       if (error) memset(&t.m_axi_rdata, 0xba, BUS);
-      else memcpy(&t.m_axi_rdata, reinterpret_cast<const void*>(b.a), BUS);
+      else memcpy(&t.m_axi_rdata, at(b.a), BUS);
       t.m_axi_rid = cur, t.m_axi_rresp = error ? 2 : 0, t.m_axi_rlast = b.n == 1;
     } else memset(&t.m_axi_rdata, random ? int(rng() & 255) : 0, BUS), t.m_axi_rlast = random;    // meaningless without rvalid
     t.m_axi_bvalid = !bq.empty() && bq.front().first <= now;
@@ -115,6 +119,7 @@ struct CopModel {
       if (t.m_axi_rvalid) {
         if (!t.m_axi_rready) die("RREADY low");
         Burst& b = rq[cur].front();
+        if (touched) touched(b.a, BUS, 0);
         b.a += BUS, beats_r++, last_id = cur, data_r += cur == 1;
         if (!--b.n) rq[cur].pop_front();
         cur = -1;
@@ -134,7 +139,8 @@ struct CopModel {
         const Beat& d = wd.front();
         if (d.last != (b.n == 1)) die("WLAST");
         if (bad(b.a)) wbad = true;
-        else for (int i = 0; i < BUS; i++) if (d.strb >> i & 1) reinterpret_cast<uint8_t*>(b.a)[i] = d.d[i];
+        else for (int i = 0; i < BUS; i++) if (d.strb >> i & 1) at(b.a)[i] = d.d[i];
+        if (touched && d.strb) touched(b.a, BUS, 1);
         b.a += BUS;
         if (!--b.n) wq.pop_front(), bq.push_back({when(speed.b_late), wbad ? 2 : 0}), wbad = false;
       }

@@ -10,7 +10,8 @@
 | **LiteX 版 SoC** | RISC-V CPU（VexRiscv）和自製 NPU 共用晶片內記憶體，一顆 FPGA 就是完整系統 | Cyclone V 5CEFA9F23I7N | `npu_soc/` | [litex_npu_evaluation.md](docs/litex_npu_evaluation.md) |
 | **X-HEEP + NVDLA** | RISC-V MCU 加上 NVIDIA 的開源加速器，執行 MTCNN 人臉偵測 | ZCU104 | `hw/`、`sw/`、`tools/`、`configs/` | [本頁後半](#x-heep--nvdla-版)、[spec_evaluation.md](docs/spec_evaluation.md) |
 
-> **狀態（2026-12-25）：三套都只在模擬中驗證過。** Vivado／Quartus 合成、實際時脈、上板和 Linux 驅動程式都還沒做。
+> **狀態（2026-12-27）：三套都只在模擬中驗證過。** Vivado／Quartus 合成、實際時脈和上板都還沒做。
+> `npu_cop` 的 Linux 和 FreeRTOS 韌體已寫好，在模擬的 ZCU102 上跑過（[比較](docs/npu_firmware.md)）。
 > 資源是 Yosys 預估；`npu_cop` 的時間以假設的 100 MHz 換算。
 
 ## 目前結果（`npu_cop`）
@@ -24,7 +25,7 @@
 | ViT-Tiny 96×96 | 58 ms | 17 ms |
 | 占 ZCU102 的 LUT／BRAM／DSP | 7%／17%／4% | 53%／49%／51% |
 
-- 時間含 DRAM 搬運，**不含 CPU 上的工作**（例如 softmax）。
+- 時間含 DRAM 搬運，**不含 CPU 上的工作**（例如 softmax）；加上 CPU 和作業系統的時間見 [npu_firmware.md](docs/npu_firmware.md)。
 - 39 個模型和 15 個應用模型檔在兩種大小的模擬中，輸出都和 PC 版的 TFLite Micro 逐位元相同；另有約 5.4 萬個隨機測試。
 - 手部追蹤 60 FPS、1 kHz 控制、ECG 的結果和建議配置：[npu_applications.md](docs/npu_applications.md)。
 
@@ -40,6 +41,8 @@ NPU、驅動程式和整合電路是自己寫的，其餘建立在這些專案�
 | [x-heep/x-heep](https://github.com/x-heep/x-heep)（原 esl-epfl/x-heep） | X-HEEP + NVDLA | RISC-V MCU（CPU 是 cv32e40p） |
 | [nvdla/hw](https://github.com/nvdla/hw)、[nvdla/sw](https://github.com/nvdla/sw) | X-HEEP + NVDLA | nv_small 加速器、韌體和模型編譯器 |
 | [kpzhang93/MTCNN_face_detection_alignment](https://github.com/kpzhang93/MTCNN_face_detection_alignment) | X-HEEP + NVDLA | 人臉偵測模型 |
+| [torvalds/linux](https://github.com/torvalds/linux)（6.18 長期版）、[FreeRTOS/FreeRTOS-Kernel](https://github.com/FreeRTOS/FreeRTOS-Kernel) | `npu_cop` | 控制 NPU 的兩種作業系統 |
+| [qemu/qemu](https://github.com/qemu/qemu) | `npu_cop` | 模擬 ZCU102 的處理器，接上 NPU 的 RTL；有修改 |
 | [verilator/verilator](https://github.com/verilator/verilator)、[YosysHQ/yosys](https://github.com/YosysHQ/yosys) | 全部 | 模擬、資源預估 |
 
 第三方原始碼不放在這個儲存庫裡，由腳本下載固定的版本。
@@ -56,6 +59,8 @@ make npu-cop-test N=16 CORES=4 KB=256 XB=16      # 換成 4 個 16×16
 make npu-zoo npu-arch npu-public                 # LiteX 版整顆 SoC 跑 36 個模型，也產生下一步要用的模型
 make npu-cop-models    # 39 個模型在 npu_cop 上執行（約 4 分鐘）
 make npu-stream        # 時間序列模型逐段即時推論（約 1 分鐘）
+make os-deps os-build  # Linux 和 FreeRTOS 韌體，以及模擬 ZCU102 的 QEMU（需要 Docker，下載約 0.7 GB）
+make os-test           # 四種系統跑模型和 1 kHz 迴圈（約 1 分鐘）
 ```
 
 X-HEEP + NVDLA 版從 `make deps` 開始，見[後半](#快速開始)。
@@ -68,6 +73,7 @@ X-HEEP + NVDLA 版從 `make deps` 開始，見[後半](#快速開始)。
 npu_soc/rtl/cop/        獨立 NPU（npu_cop）的電路，最上層是 npu_cop.v
 npu_soc/rtl/            LiteX 版的 NPU 電路
 npu_soc/sw/             驅動程式、NPU 運算子、韌體、逐段推論、語言模型
+npu_soc/os/             Linux 驅動程式、FreeRTOS 韌體、模擬的 ZCU102、兩者的比較
 npu_soc/sim/            隨機測試、模型測試、整顆 SoC 和兩顆 NPU 的模擬
 npu_soc/model/          模型的產生、轉換和分析
 npu_soc/apps/           關節映射、ECG 的資料處理和訓練
@@ -88,6 +94,7 @@ docs/                   文件
 | 文件 | 內容 |
 |---|---|
 | [npu_coprocessor.md](docs/npu_coprocessor.md) | 獨立 NPU 的架構、參數、暫存器、驅動程式、驗證，以及接到 ZCU102 的規劃 |
+| [npu_firmware.md](docs/npu_firmware.md) | Linux 和 RTOS 韌體的比較：跑模型的時間、1 kHz 即時性、兩者同時執行 |
 | [npu_applications.md](docs/npu_applications.md) | 手部追蹤、關節映射、1 kHz 時序網路、ECG |
 | [npu_realtime.md](docs/npu_realtime.md) | TCN 等時間序列模型的即時處理 |
 | [npu_utilization.md](docs/npu_utilization.md) | MAC 使用率，以及和 Eyeriss v2 的比較 |

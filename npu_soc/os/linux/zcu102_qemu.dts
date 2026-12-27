@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: GPL-2.0-only OR Apache-2.0
+// The parts of a ZCU102 that QEMU has and this test needs, with fixed clocks: QEMU has no power management firmware, which gives a real board its clocks.
+// On a board: the device tree of the kernel (xilinx/zynqmp-zcu102-rev1.0.dts) with the overlay npu_cop.dtso.
+/dts-v1/;
+/ {
+	compatible = "xlnx,zynqmp-zcu102", "xlnx,zynqmp";
+	model = "ZCU102 in QEMU with npu_cop";
+	#address-cells = <2>;
+	#size-cells = <2>;
+	interrupt-parent = <&gic>;
+	chosen { stdout-path = "serial0:115200n8"; };
+	aliases { serial0 = &uart0; };
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+		cpu@0 { compatible = "arm,cortex-a53"; device_type = "cpu"; enable-method = "psci"; reg = <0>; next-level-cache = <&l2>; };
+		cpu@1 { compatible = "arm,cortex-a53"; device_type = "cpu"; enable-method = "psci"; reg = <1>; next-level-cache = <&l2>; };
+		cpu@2 { compatible = "arm,cortex-a53"; device_type = "cpu"; enable-method = "psci"; reg = <2>; next-level-cache = <&l2>; };
+		cpu@3 { compatible = "arm,cortex-a53"; device_type = "cpu"; enable-method = "psci"; reg = <3>; next-level-cache = <&l2>; };
+		l2: l2-cache { compatible = "cache"; cache-level = <2>; cache-unified; };
+	};
+	psci { compatible = "arm,psci-0.2"; method = "smc"; };
+	timer { compatible = "arm,armv8-timer"; interrupts = <1 13 0xf08>, <1 14 0xf08>, <1 11 0xf08>, <1 10 0xf08>; };
+	memory@0 { device_type = "memory"; reg = <0 0 0 0x80000000>; };
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+		rpu@60000000 { reg = <0 0x60000000 0 0x20000000>; no-map; };	/* firmware of the Cortex-R5, its models and NPU buffers: freertos/bsp.h */
+	};
+	uart_clk: clock-100m { compatible = "fixed-clock"; #clock-cells = <0>; clock-frequency = <100000000>; };
+	axi {
+		compatible = "simple-bus";
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+		gic: interrupt-controller@f9010000 {
+			compatible = "arm,gic-400";
+			#interrupt-cells = <3>;
+			interrupt-controller;
+			reg = <0 0xf9010000 0 0x10000>, <0 0xf9020000 0 0x20000>, <0 0xf9040000 0 0x20000>, <0 0xf9060000 0 0x20000>;
+			interrupts = <1 9 0xf04>;
+		};
+		uart0: serial@ff000000 {
+			compatible = "xlnx,zynqmp-uart", "cdns,uart-r1p12";
+			reg = <0 0xff000000 0 0x1000>;
+			interrupts = <0 21 4>;
+			clocks = <&uart_clk>, <&uart_clk>;
+			clock-names = "uart_clk", "pclk";
+		};
+		npu0: npu@a0000000 { compatible = "edge-npu,npu-cop"; reg = <0 0xa0000000 0 0x1000>; interrupts = <0 89 4>; clocks = <&uart_clk>; dma-coherent; };
+		npu1: npu@a0010000 { compatible = "edge-npu,npu-cop"; reg = <0 0xa0010000 0 0x1000>; interrupts = <0 90 4>; clocks = <&uart_clk>; dma-coherent; status = "disabled"; };
+	};
+};

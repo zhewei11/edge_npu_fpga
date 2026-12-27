@@ -24,7 +24,8 @@ FPGA_OUT  := $(ROOT)/build/fpga/zcu104
         fpga-tcl fpga-lint fpga-estimate fpga-estimate-cv fpga-estimate-xheep fpga-project fpga fpga-program fpga-run clean \
         npu-deps npu-model npu-test npu-soc npu-fw npu-sim npu-estimate npu-quartus npu-program npu-run \
         npu-zoo npu-arch npu-arch-models npu-public npu-soc-sim-sdram npu-llm npu-survey npu-soc-sdram npu-quartus-llm \
-        npu-cop-test npu-cop-sizes npu-cop-check npu-cop-netlist npu-cop-shared npu-cop-models npu-apps npu-two npu-stream npu-cop-estimate npu-utilization
+        npu-cop-test npu-cop-sizes npu-cop-check npu-cop-netlist npu-cop-shared npu-cop-models npu-apps npu-two npu-stream npu-cop-estimate npu-utilization \
+        os-deps os-build os-test os-compare
 
 help:
 	@echo "Setup      deps              third-party repos @ pinned commits, patches, venvs, toolchain, docker, nv_small RTL"
@@ -72,6 +73,10 @@ help:
 	@echo "           npu-two           vision and 1 kHz control on two coprocessors that share one DRAM (docs/npu_applications.md, ~4 min)"
 	@echo "           npu-cop-estimate  its ZCU102 / ZCU104 resources with Yosys, and its longest paths"
 	@echo "           npu-utilization   share of the MAC array in use, causes, larger arrays, zeros in the models (docs/npu_utilization.md)"
+	@echo "           os-deps           for the next three, after npu-deps: Linux, FreeRTOS, QEMU, compilers (docs/npu_firmware.md, 0.7 GB)"
+	@echo "           os-build          the coprocessor's driver and one application for Linux and FreeRTOS, and a ZCU102 to run them on: QEMU with the NPU's RTL (needs Docker)"
+	@echo "           os-test           models, 1 kHz loop, errors on every system and on Linux + FreeRTOS together (~1 min)"
+	@echo "           os-compare        Linux and FreeRTOS side by side: 16 models, two NPU sizes, 1 kHz with and without load (1 - 2 hours)"
 	@echo "           npu-estimate      Cyclone V + UltraScale+ resources with Yosys (~1 min)"
 	@echo "           npu-quartus       Quartus project for 5CEFA9F23I7N; compiles it when quartus_sh is installed"
 	@echo "           npu-quartus-llm   the same with SDRAM and the language-model firmware (build/npu/quartus_sdram)"
@@ -329,6 +334,23 @@ npu-cop-estimate:
 npu-utilization:
 	$(NPU_PY) npu_soc/model/utilization.py; $(NPU_PY) npu_soc/model/utilization.py --why
 	$(NPU_PY) npu_soc/model/sparsity.py $(PUBLIC:%=$(NPU)/survey/%.tflite) $(PRETRAINED:%=$(ARCH)/%.tflite) $(filter-out %dtln_noise_suppression.tflite %micro_speech_lstm.tflite,$(ZOOM:%=$(ZOO)/%.tflite))
+
+# ---------------------------------------------------------------- the coprocessor on Linux and on FreeRTOS, on a simulated ZCU102 (docs/npu_firmware.md)
+os-deps:
+	STEPS="os toolchain" scripts/fetch_deps.sh
+os-build:
+	@npu_soc/os/qemu/build_rtl.sh
+	@N=16 CORES=4 KB=256 XB=16 npu_soc/os/qemu/build_rtl.sh
+	@npu_soc/os/qemu/build_qemu.sh
+	@npu_soc/os/build_freertos.sh
+	@npu_soc/os/build_linux.sh
+os-test:
+	@npu_soc/os/compare.py test
+os-compare:
+	npu_soc/os/compare.py models
+	npu_soc/os/compare.py models --npu 4x16x16
+	npu_soc/os/compare.py realtime
+	npu_soc/os/compare.py together
 
 npu-survey:
 	$(NPU_PY) npu_soc/model/survey.py --check

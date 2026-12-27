@@ -65,7 +65,7 @@ static int failed, batching, dry;                        /* failed: a list ended
  * length, and the list. Entries and lists begin at multiples of 64 bytes. */
 enum { KEPT_HEAD = 8 };
 enum { KEEP_OFF, KEEP_ON, KEEP_FULL, KEEP_NOT };         /* the lists of this run are being copied to `at`; no room for them; the host takes part, so lists are not enough */
-static struct { uint64_t *p; uint32_t size, used, at; int state; } kept_;
+static struct kept { uint64_t *p; uint32_t size, used, at; int state; } kept_;
 static void put(uint64_t w) { list[words++] = w; }
 static void keep_list(void) {
   const uint32_t n = 8 + (words + 7 & ~7u);
@@ -84,6 +84,16 @@ static void flush(void) {
   }
   words = 0;
   for (int i = 0; i < MAX_CORES; i++) known[i] = 0;
+}
+static int send_kept(const uint64_t *p, int quiet) {     /* the lists of an entry; quiet: the caller looks after the caches */
+  const uint64_t *l = p + KEPT_HEAD;
+  for (uint32_t i = 0; i < p[3] && !failed; i++) {
+    uint32_t cycles = 0;
+    const uint32_t n = (uint32_t)l[0];
+    if (quiet ? cop_send(l + 8, n, &cycles) : cop_run(l + 8, n, &cycles)) failed = 1;
+    npu_busy_cycles += cycles, npu_lists++, l += 8 + (n + 7 & ~7u);
+  }
+  return failed ? -1 : 0;
 }
 static void room(uint32_t n) { if (words + n >= COP_LIST_WORDS) flush(); }      /* the engines and their buffers keep their contents */
 static void wait_on(uint32_t cores, uint32_t what) {

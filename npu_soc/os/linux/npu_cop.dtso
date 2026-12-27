@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: GPL-2.0-only OR Apache-2.0
+// The NPU in the programmable logic of a ZCU102 (or another Zynq UltraScale+): registers at M_AXI_HPM0_FPD, interrupt pl_ps_irq0[0].
+// dma-coherent only if the NPU's AXI master goes to an S_AXI_HPC port; with an HP port leave the line out, the buffers are then uncached.
+/dts-v1/;
+/plugin/;
+&{/axi} {
+	#address-cells = <2>;
+	#size-cells = <2>;
+	npu@a0000000 {
+		compatible = "edge-npu,npu-cop";
+		reg = <0x0 0xa0000000 0x0 0x1000>;
+		interrupt-parent = <&gic>;
+		interrupts = <0 89 4>;
+		clocks = <&zynqmp_clk 71>;	/* PL0_REF */
+		dma-coherent;
+	};
+};

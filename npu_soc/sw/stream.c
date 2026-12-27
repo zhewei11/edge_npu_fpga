@@ -1,12 +1,15 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "stream.h"
 #include <stddef.h>
+#include <string.h>
 #include "npu_cop.h"
 
 static uint32_t up64(uint32_t n) { return (n + 63) & ~63u; }
-static int ring_rows(const stream_tensor_t *t, int frames) {           /* whole hops, so that new rows are never split */
+static int ring_rows(const stream_tensor_t *t, int frames) {           /* whole hops, so that new rows are never split; a power of two, so that all rings repeat together soon */
   const uint32_t n = t->rows * (uint32_t)frames;
-  return (int)(n * ((t->history + n - 1) / n + 1));
+  uint32_t hops = 1;
+  while (hops * n < t->history + n) hops *= 2;
+  return (int)(hops * n);
 }
 static const stream_tensor_t *tensors(const stream_file_t *f) { return (const stream_tensor_t *)(f + 1); }
 
@@ -21,9 +24,10 @@ void stream_reset(stream_t *s) {
   for (uint32_t i = 0; i < s->file->tensors; i++) {
     stream_buf_t *b = s->buf + i;
     const uint32_t n = (uint32_t)b->ring * s->tensor[i].ch;
-    for (uint32_t k = 0; k < n; k++) b->p[k] = (int8_t)s->tensor[i].zero;
+    cop_drop(b->p, n), memset(b->p, (int8_t)s->tensor[i].zero, n), cop_clean(b->p, n);
     b->at = 0;
   }
+  s->phase = 0;
 }
 
 static const int32_t *words_at(const stream_t *s, int32_t at) { return at == STREAM_NONE ? 0 : (const int32_t *)(s->consts + at); }
@@ -61,12 +65,40 @@ static int run(const stream_t *s, const stream_layer_t *l) {
 /* Everything of a hop goes into command lists that follow each other; the host only waits for the end. After an error the rings stay where they are:
  * a hop writes only new rows, so the past is intact and the same hop can be computed again. */
 int stream_run(stream_t *s) {
+  uint32_t n;
   int rc = 0;
-  npu_batch(1);
-  for (uint32_t i = 0; i < s->file->layers && !rc; i++) rc = run(s, s->layer + i);
-  if (npu_batch(0) || rc) return -1;
+  if (s->lists) {
+    const int8_t *const in = stream_in(s, &n);
+    cop_clean(in, n);
+    if (npu_repeat(s->lists + s->lists[s->phase])) return -1;
+    const int8_t *const out = stream_out(s, &n);
+    cop_drop(out, n), s->phase = (s->phase + 1) % s->phases;
+  } else {
+    npu_batch(1);
+    for (uint32_t i = 0; i < s->file->layers && !rc; i++) rc = run(s, s->layer + i);
+    if (npu_batch(0) || rc) return -1;
+  }
   for (uint32_t i = 0; i < s->file->tensors; i++) s->buf[i].at = (s->buf[i].at + s->buf[i].rows) % s->buf[i].ring;
   return 0;
+}
+uint32_t stream_record(stream_t *s, void *memory, uint32_t bytes) {
+  uint64_t *const m = (uint64_t *)memory;
+  const uint32_t room = bytes / 8;
+  uint32_t at, n = 1;
+  s->lists = 0, s->phases = 1;
+  for (uint32_t i = 0; i < s->file->tensors; i++) if ((uint32_t)(s->buf[i].ring / s->buf[i].rows) > s->phases) s->phases = (uint32_t)(s->buf[i].ring / s->buf[i].rows);
+  at = (s->phases + 7) & ~7u;
+  stream_reset(s);
+  for (uint32_t i = 0; i < s->phases && n; i++, at += n) {
+    if (at >= room) { n = 0; break; }
+    npu_record(m + at, room - at);
+    const int rc = stream_run(s);
+    n = npu_record(0, 0), m[i] = at;
+    if (rc) n = 0;
+  }
+  if (n) cop_clean(m, at * 8), s->lists = m;
+  stream_reset(s);
+  return n ? at * 8 : 0;
 }
 int8_t *stream_in(const stream_t *s, uint32_t *bytes) {
   if (bytes) *bytes = (uint32_t)s->buf[s->file->in].rows * s->tensor[s->file->in].ch;
@@ -81,6 +113,7 @@ int stream_open(stream_t *s, const void *file, int frames, void *mem) {
   const stream_file_t *f = (const stream_file_t *)file;
   int8_t *p = (int8_t *)mem;
   if (f->magic != STREAM_MAGIC || frames < 1) return -1;
+  s->lists = 0, s->phases = 1, s->phase = 0;
   s->file = f, s->tensor = tensors(f), s->layer = (const stream_layer_t *)(s->tensor + f->tensors), s->consts = (const int8_t *)file + f->consts_at;
   s->buf = (stream_buf_t *)mem, p += up64(f->tensors * (uint32_t)sizeof(stream_buf_t));
   for (uint32_t i = 0; i < f->tensors; i++) {

@@ -11,6 +11,7 @@ NPU、驅動程式、整合電路和應用程式是這個專案自己寫的。CP
 | 設計 | 自己寫的 | 採用的專案 |
 |---|---|---|
 | **獨立 NPU `npu_cop`**（主線，ZCU102 以上） | NPU 電路、驅動程式、運算子、測試（`npu_soc/rtl/cop`、`npu_soc/sw`、`npu_soc/sim`） | TFLite Micro、FlatBuffers |
+| 　`npu_cop` 的 Linux 和 RTOS 韌體 | Linux 核心驅動程式、FreeRTOS 的硬體層、共用的應用程式、模擬用的裝置和時間模型（`npu_soc/os`） | Linux、FreeRTOS、QEMU、xPack GCC |
 | **LiteX 版 SoC**（Cyclone V 5CEFA9F23I7N） | NPU 電路、驅動程式、韌體、SoC 組態（`npu_soc/`） | LiteX、LiteDRAM、LiteX-Boards、Migen、VexRiscv、TFLite Micro、FlatBuffers |
 | **X-HEEP + NVDLA**（ZCU104） | 兩者之間的橋接電路、張量記憶體、韌體裸機層、人臉偵測程式、模型轉換（`hw/`、`sw/`、`tools/`） | X-HEEP（含 cv32e40p 等 IP）、NVDLA 硬體與軟體、MTCNN |
 
@@ -49,6 +50,9 @@ NPU、驅動程式、整合電路和應用程式是這個專案自己寫的。CP
 | [google/flatbuffers](https://github.com/google/flatbuffers) | [`v25.9.23`](https://github.com/google/flatbuffers/tree/v25.9.23) | Apache-2.0 | 讀取 `.tflite`，只用標頭檔 | 沒有 |
 | [nvdla/sw](https://github.com/nvdla/sw) | [`79538ba1`](https://github.com/nvdla/sw/tree/79538ba1b52b040a4a4645f630e457fa01839e90) | BSD-3-Clause | `kmd/firmware` 編進 RISC-V 韌體；`nvdla_compiler`（官方預先編譯的執行檔）轉換模型 | 沒有；取代 Linux 驅動程式的裸機層另外寫在 `sw/nvdla_bm` |
 | [xpack-dev-tools/riscv-none-elf-gcc-xpack](https://github.com/xpack-dev-tools/riscv-none-elf-gcc-xpack) | [`v15.2.0-1`](https://github.com/xpack-dev-tools/riscv-none-elf-gcc-xpack/releases/tag/v15.2.0-1) | 打包程式 MIT；GCC、newlib 依各自的授權 | RISC-V 編譯器；韌體會連結它附的 newlib-nano 和 libgcc | 沒有 |
+| [torvalds/linux](https://github.com/torvalds/linux)，取自 [kernel.org](https://www.kernel.org/) | [6.18.71](https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.71.tar.xz) | GPL-2.0-only WITH Linux-syscall-note | `npu_cop` 的 Linux 韌體，精簡組態在 `npu_soc/os/linux/kernel.config` | 沒有；驅動程式 `npu_cop_drv.c` 是另外編譯的模組 |
+| [FreeRTOS/FreeRTOS-Kernel](https://github.com/FreeRTOS/FreeRTOS-Kernel) | [`89592801`](https://github.com/FreeRTOS/FreeRTOS-Kernel/tree/89592801dd8b73329a7583719b7e3567b50910e5)（V11.3.3） | MIT | `npu_cop` 的 RTOS 韌體，使用官方的 `ARM_CR5` 和 `ARM_AARCH64` 移植 | 沒有 |
+| xpack-dev-tools：[aarch64-none-elf-gcc-xpack](https://github.com/xpack-dev-tools/aarch64-none-elf-gcc-xpack)、[arm-none-eabi-gcc-xpack](https://github.com/xpack-dev-tools/arm-none-eabi-gcc-xpack) | v14.2.1-1.1 | 打包程式 MIT；GCC、newlib 依各自的授權 | 編譯 Cortex-A53 和 Cortex-R5 的 FreeRTOS 韌體；韌體會連結它們附的 newlib 和 libgcc | 沒有 |
 | litex-hub：[pythondata-software-picolibc](https://github.com/litex-hub/pythondata-software-picolibc)、[pythondata-software-compiler_rt](https://github.com/litex-hub/pythondata-software-compiler_rt) | `6a13ccce`、`6eb76609` | 依各自內附的授權 | 只是 LiteX 的產生器執行時需要，**沒有**連結進韌體 | 沒有 |
 
 ## 5. 模型與資料
@@ -83,9 +87,10 @@ NPU、驅動程式、整合電路和應用程式是這個專案自己寫的。CP
 | [google-ai-edge/LiteRT](https://github.com/google-ai-edge/LiteRT) | 2.5.0，量化工具 0.13.0 | Apache-2.0 | 模型轉 INT8、在 PC 上執行 |
 | [tensorflow/tensorflow](https://github.com/tensorflow/tensorflow) | 2.22.1 | Apache-2.0 | 產生測試用的模型 |
 | [pytorch/pytorch](https://github.com/pytorch/pytorch)、[MIT-LCP/wfdb-python](https://github.com/MIT-LCP/wfdb-python) | 使用者環境的版本 | BSD-3-Clause、MIT | 依序用於讀 ECG 權重、讀 ECG 資料 |
+| [qemu/qemu](https://gitlab.com/qemu-project/qemu)，取自 [download.qemu.org](https://download.qemu.org/) | 11.1.4 | GPL-2.0，部分檔案用其他相容授權 | 模擬 ZCU102 的處理器，執行 Linux 和 FreeRTOS。**有修改**：`npu_soc/os/qemu/qemu.patch`，另外加入 NPU 裝置和每顆處理器各自的時間 |
 | [x-heep/fusesoc](https://github.com/x-heep/fusesoc)、[x-heep/edalize](https://github.com/x-heep/edalize) | X-HEEP 指定 | BSD-2-Clause | X-HEEP 的建置工具 |
 
-另外用到 Docker 的 `ubuntu:20.04` 映像（NVDLA 的工具只能在 x86-64 Linux 上執行），以及 `requirements.txt`、`npu_soc/requirements.txt` 列的 Python 套件。
+另外用到 Docker 的 `ubuntu:20.04` 映像（NVDLA 的工具只能在 x86-64 Linux 上執行）和 `debian:trixie-slim` 映像（編譯 Linux 韌體），以及 `requirements.txt`、`npu_soc/requirements.txt` 列的 Python 套件。
 
 ## 7. 儲存庫裡來自別人的檔案
 
@@ -96,15 +101,20 @@ NPU、驅動程式、整合電路和應用程式是這個專案自己寫的。CP
 | `configs/xheep_nvdla.py` | X-HEEP 的 `configs/general.py`（EPFL） | Apache-2.0 | CPU、記憶體大小和 NVDLA 的位址區 |
 | `npu_soc/soc/npu_soc.py` | LiteX-Boards 的 `targets/qmtech_5cefa5.py`（Hans Baier） | BSD-2-Clause | 只有時脈和 SDRAM 接法參考原檔，約 9 行 |
 | `tools/model/caffe_pb/` | nvdla/sw 的 `ditcaffe.proto`，源自 [BVLC/caffe](https://github.com/BVLC/caffe) | BSD-3-Clause、BSD-2-Clause | 沒有改；`ditcaffe_pb2.py` 由它產生 |
+| `npu_soc/os/qemu/qemu.patch` | QEMU 11.1.4 | 依各個檔案：GPL-2.0-or-later、LGPL-2.1-or-later、MIT | 修補檔，前後文的幾行來自原檔 |
 | `models/mtcnn/src/det*.prototxt`、`det*.caffemodel` | kpzhang93/MTCNN_face_detection_alignment（Kaipeng Zhang） | MIT | 沒有改 |
 | `models/mtcnn/src/test1.jpg` | [Women workers employed as wipers in the roundhouse having lunch in their rest room](https://commons.wikimedia.org/wiki/File:Roundhouse_wipers.jpg)，Jack Delano 攝，1943 年 4 月；國會圖書館 LC-DIG-fsac-1a34808 | 公有領域 | 裁切右半邊，640×480 |
 | `models/mtcnn/src/test2.jpg` | [Annette del Sur publicizing salvage campaign in yard of Douglas Aircraft Company](https://commons.wikimedia.org/wiki/File:Annette_del_Sur_publicizing_salvage_campaign_1a35347v.jpg)，Alfred T. Palmer 攝，1942 年 10 月；國會圖書館 LC-DIG-fsac-1a35347 | 公有領域 | 裁切並縮成 640×480 |
+
+**自己寫、但不是 Apache-2.0 的檔案：** `npu_soc/os/qemu/` 的 `npu_cop_dev.c`、`icount-model.c`、`timing.c` 會編進或載入 QEMU，用 GPL-2.0-or-later。`npu_soc/os/linux/` 的核心驅動程式、介面標頭檔和裝置樹是 GPL-2.0-only 或 Apache-2.0 任選（標頭檔另有 Linux-syscall-note），核心組態檔是 GPL-2.0-only。各檔案第一行都有標示。
+
+**編好的 QEMU 請只在本機測試用，不要散布：** 它會載入 Apache-2.0 的 NPU 模型，而 QEMU 整體是 GPL-2.0，兩者的授權不相容。
 
 授權全文在 `LICENSE`、`licenses/`、`tools/model/caffe_pb/LICENSE` 和 `models/mtcnn/src/LICENSE.MTCNN`。
 
 兩張照片是美國聯邦政府的攝影師在公務中拍攝的，在美國屬於公有領域，國會圖書館也註明沒有已知的使用限制。照片裡是真實人物，請只當測試資料用，不要用來代言或宣傳產品。
 
-**其餘檔案都是自己寫的。** 2026-12-25 把本儲存庫的 155 個程式檔和上述專案的 12,088 個原始檔逐行比對過：除了上表的檔案，只有介面名稱、`#include` 和一般語句相同；NPU 的電路（`npu_soc/rtl/`）沒有來自上游的程式碼。
+**其餘檔案都是自己寫的。** 2026-12-25 把本儲存庫的 155 個程式檔和上述專案的 12,088 個原始檔逐行比對過：除了上表的檔案，只有介面名稱、`#include` 和一般語句相同；NPU 的電路（`npu_soc/rtl/`）沒有來自上游的程式碼。2026-12-27 用同樣方法把 `npu_soc/os/` 的 30 個檔案和 QEMU、FreeRTOS、Linux 的相關目錄、TFLite Micro 共 7,483 個原始檔比對過，除了 `qemu.patch`，只有設定項名稱、裝置樹屬性和常見的宣告相同。
 
 ## 8. 評估過、沒有採用的專案
 
@@ -118,6 +128,6 @@ NPU、驅動程式、整合電路和應用程式是這個專案自己寫的。CP
 
 ## 9. 本專案自己的授權
 
-自己寫的檔案採用 [Apache License 2.0](LICENSE)；第 7 節的檔案保留原本的授權。第三方專案不在儲存庫裡，下載後各自適用它們的授權，散布編譯結果（bitstream、韌體）時也要一併遵守。
+自己寫的檔案採用 [Apache License 2.0](LICENSE)；第 7 節的檔案保留原本的授權。`npu_soc/os/` 有少數檔案是 GPL，見第 7 節。第三方專案不在儲存庫裡，下載後各自適用它們的授權，散布編譯結果（bitstream、韌體）時也要一併遵守。
 
 更換任何一個專案的版本時，要改 `scripts/fetch_deps.sh`、重跑測試，並更新這份文件。

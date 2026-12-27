@@ -57,7 +57,7 @@
 | 檔案 | 內容 |
 |---|---|
 | `npu_soc/model/stream_convert.cc` | 轉檔，在 PC 上執行 |
-| `npu_soc/sw/stream.c`、`stream.h` | 執行引擎：純 C，不需要 OS 或 TFLite |
+| `npu_soc/sw/stream.c`、`stream.h` | 執行引擎：純 C，不需要 OS 或 TFLite。在 Linux 和 FreeRTOS 上都測過 |
 | `npu_soc/sim/run_stream.sh` | 轉檔、模擬，並和 TFLite Micro 整段計算的結果逐 byte 比對 |
 
 ```c
@@ -68,6 +68,12 @@ for (;;) {
   play(stream_out(&s, 0));
 }
 ```
+
+**事先寫好命令清單（建議 1 kHz 這類快迴圈使用）：** `stream_open()` 之後呼叫一次 `stream_record(&s, lists, bytes)`，驅動程式會先把環狀緩衝區每個位置的命令清單都寫好。之後每個 hop，CPU 只要複製輸入和敲一次 doorbell，不再重新安排工作。以 `dstcn_causal` 為例，Cortex-R5 每個 hop 從計時器到算完的時間從 564 降到 278 µs（[npu_firmware.md](npu_firmware.md) 第 3 節）。
+
+- 代價是記憶體和開機時間：`dstcn_causal` 的環狀緩衝區每 256 個 hop 重複一次，清單共 2 MB，寫一次要 0.09–0.16 秒。
+- 為了讓所有環狀緩衝區盡快回到同樣的位置，每個的長度改成 2 的次方，因此較大：`dstcn_causal` 從 42 KB 變成 72 KB。
+- 記憶體不夠時 `stream_record()` 回傳 0，其他功能照常。
 
 - **frame** 是讓每一層都剛好輸出整數列的最少輸入列數，由轉檔程式算出，例如步幅 8 再乘 2 的網路是 16 個取樣點。
 - **常數留在晶片內：** 權重和量化參數最多用掉每個陣列緩衝區的 3/4，只在開始時載入一次，放不下的每個 hop 從 DRAM 讀。
@@ -141,7 +147,7 @@ for (;;) {
 ## 6. 還沒驗證或還沒做
 
 - **時脈和實機：** 100 MHz 是假設值，還沒用 Vivado 合成，也沒上板。
-- **主 CPU 的時間：** 每個 hop 只要寫一兩份命令清單，在這台 Mac 上不到 0.1 ms，在 ARM 上沒有量過。Linux 的中斷延遲和排程抖動也沒算進去。
+- **主 CPU 的時間：** 上面的數字只含 NPU 和 DRAM。加上 Cortex-A53 或 Cortex-R5 的工作、中斷和排程後要多久，見 [npu_firmware.md](npu_firmware.md)（模擬值，還沒有實機數字）。
 - **特徵擷取**（FFT、mel）不在 NPU 上。
 - **往後看幾個 frame 的模型**（look-ahead）目前不能轉檔。
 - **固定開銷還能再降：** 影像模型已經能讓層與層之間的資料留在晶片內（`npu_fuse.h`，見 [npu_coprocessor.md](npu_coprocessor.md) 第 6 節），但逐段推論還沒有使用這項功能，資料仍經過 DRAM。

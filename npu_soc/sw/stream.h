@@ -41,6 +41,8 @@ typedef struct {
   const int8_t *consts;
   stream_buf_t *buf;
   uint32_t pinned;                                                     /* bytes of constants that stay on the chip */
+  const uint64_t *lists;                                               /* stream_record(): where each phase begins, then its command lists */
+  uint32_t phases, phase;                                              /* after so many hops all rings are at the same places again */
 } stream_t;
 
 /* Memory for `frames` frames per hop; it and the file must be reachable by the NPU, both 64-byte aligned. */
@@ -49,6 +51,10 @@ int stream_open(stream_t *s, const void *file, int frames, void *mem);  /* 0, or
 void stream_reset(stream_t *s);                                        /* as if the past were silence */
 int8_t *stream_in(const stream_t *s, uint32_t *bytes);                  /* where the next hop's input goes (another place every time) */
 int stream_run(stream_t *s);                                           /* one hop; 0, or -1: then npu_recover() and stream_run() again, the input is still there */
+/* Optional, after stream_open(): writes the command lists of all hops beforehand, one for each position of the rings, into memory within the NPU's reach
+ * (64-byte aligned). From then on the host does not plan a hop any more, it only starts it. Returns the bytes that are used; 0: no room, then everything works
+ * as without it. The rings are empty afterwards. Not together with another npu_pin(). */
+uint32_t stream_record(stream_t *s, void *memory, uint32_t bytes);
 const int8_t *stream_out(const stream_t *s, uint32_t *bytes);           /* its output, valid until the next stream_run */
 #ifdef __cplusplus
 }
