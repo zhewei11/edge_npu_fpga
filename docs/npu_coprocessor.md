@@ -1,490 +1,490 @@
-# 獨立 co-processor 形式的 NPU（npu_cop）
+# The NPU as a standalone coprocessor (npu_cop)
 
-把 NPU 做成像 NVDLA 一樣的獨立運算單元：有自己的暫存器介面、自己的晶片內記憶體、自己的 DMA。CPU 只負責下命令和等中斷。
+This version makes the NPU an independent unit in the same way as NVDLA: it has its own register interface, its own on-chip memory and its own DMA. The CPU only issues commands and waits for an interrupt.
 
-**狀態（2026-12-25，第 5 版）：** 對 RTL、驅動程式和測試做了一次全面檢查，找到並修正 20 個問題，也補上原本缺少的測試（第 8 節）。39 個 TFLite 模型，加上手部追蹤、ECG 等應用模型，在 8×8 和 4 個 16×16 的 RTL 模擬中都與 PC 版逐位元相同。
+**Status (2026-12-25, version 5):** a full review of the RTL, the driver and the tests found 20 problems. All are fixed, and the missing tests were added (section 8). In RTL simulation at 8×8 and at four 16×16, 39 TFLite models and the application models (hand tracking, ECG and others) are bit-exact with the PC version.
 
-- **最嚴重的兩個會默默算錯：** 濾波器由其他運算子算出來的模型，例如影像追蹤的範本比對（第 17 項）；有兩層以上 depth multiplier 的即時網路（第 20 項）。之前報告過的模型都沒有這兩種情況，結果不受影響。
-- **影響效能最大的一個：** 五種合法的形狀會默默改由 CPU 執行，12 導程 ECG 常用的 EEGNet 因此幾乎全在 CPU 上（第 18 項）。現在都由 NPU 執行。
-- 其他模型的結果不變，速度相同或稍快。
+- **The two most serious problems gave wrong results silently:** models whose filter is computed by another operator, such as template matching for image tracking (item 17), and real-time networks with two or more layers that use a depth multiplier (item 20). None of the models reported earlier falls into either case, so their results stand.
+- **The problem with the largest effect on speed:** five valid shapes silently fell back to the CPU. As a result EEGNet, a common network for 12-lead ECG, ran almost entirely on the CPU (item 18). The NPU now runs all five.
+- Results for the other models did not change, and their speed is the same or slightly better.
 
-**還沒做：** Vivado 合成、實際時脈、上板。Linux 和 FreeRTOS 的韌體已經寫好，在模擬的 ZCU102 上跑過同樣的模型（2026-12-27），比較見 [npu_firmware.md](npu_firmware.md)。
+**Not done yet:** Vivado synthesis, real clock speed, tests on a board. The Linux and FreeRTOS firmware is written and has run the same models on a simulated ZCU102 (2026-12-27); see [npu_firmware.md](npu_firmware.md) for the comparison.
 
-| 版本 | 內容 |
+| Version | Contents |
 |---|---|
-| 5 | 全面檢查：AXI 相容性、錯誤處理、多個模型共用一顆 NPU、Linux 需要的介面；更多形狀由 NPU 執行 |
-| 4 | 層與層之間的資料可以留在晶片內，排好的命令清單可以存起來重送（第 6 節）。手部追蹤重新找手的那一幀從 25.4 降到 12.1 ms |
-| 3 | 硬體直接支援膨脹卷積和 PReLU，轉置卷積一次做完，DMA 的連續傳輸可以重疊，時間序列模型可以逐段即時推論（[npu_realtime.md](npu_realtime.md)） |
-| 2 | 四項改良，大小改由參數決定 |
+| 5 | Full review: AXI compatibility, error handling, several models sharing one NPU, the interface Linux needs; the NPU runs more shapes |
+| 4 | Data can stay on the chip between layers, and a scheduled command list can be saved and sent again (section 6). The hand-tracking frame that has to find the hand again went from 25.4 to 12.1 ms |
+| 3 | Dilated convolution and PReLU in hardware, transposed convolution in one pass, back-to-back DMA transfers that overlap, streaming inference for time-series models ([npu_realtime.md](npu_realtime.md)) |
+| 2 | Four improvements, and the size became a parameter |
 
-實際應用（手部追蹤、ECG 等）的結果見 [npu_applications.md](npu_applications.md)。
+For results in real applications (hand tracking, ECG and others), see [npu_applications.md](npu_applications.md).
 
-## 1. 和原本的做法、NVDLA 比較
+## 1. Compared with the original design and NVDLA
 
-| | 原本（在 LiteX SoC 內） | **獨立版（`npu_cop`）** | NVDLA nv_small |
+| | Original (inside the LiteX SoC) | **Standalone (`npu_cop`)** | NVDLA nv_small |
 |---|---|---|---|
-| CPU 控制介面 | Wishbone 暫存器 | AXI4-Lite 暫存器 + 中斷 | CSB 暫存器 + 中斷 |
-| 資料記憶體 | 和 CPU **共用** 896 KB | **自己的** 512 KB（可調），CPU 看不到 | 自己的 128 KB（CBUF） |
-| 外部記憶體 | SoC 的 DMA 代搬，由 CPU 安排 | 自己的 AXI4 master，64／128／256-bit | 自己的 AXI master（DBB），64-bit |
-| CPU 要做的事 | 每一塊都要設定、啟動、等待 | 每個運算子寫一份命令清單，敲一次 doorbell | 每一層設定暫存器 |
-| 可以搭配的 CPU | 綁定這顆 LiteX SoC | 任何有 AXI 的 CPU：Zynq 的 ARM、X-HEEP（要加轉接）、VexRiscv | 任何（要加轉接） |
-| 運算 | 8×8 INT8 MAC，42 種 TFLite 運算子 | 8×8 到 32×32，1–8 個陣列，同樣的運算子 | 8×8 INT8 MAC，只有 CNN |
+| CPU control interface | Wishbone registers | AXI4-Lite registers + interrupt | CSB registers + interrupt |
+| Data memory | 896 KB **shared** with the CPU | **Its own** 512 KB (configurable), not visible to the CPU | Its own 128 KB (CBUF) |
+| External memory | Moved by the SoC's DMA, scheduled by the CPU | Its own AXI4 master, 64/128/256-bit | Its own AXI master (DBB), 64-bit |
+| What the CPU does | Sets up, starts and waits for every tile | Writes one command list per operator and rings the doorbell once | Sets registers for every layer |
+| CPUs it works with | Tied to this LiteX SoC | Any CPU with AXI: the ARM cores of a Zynq, X-HEEP (needs an adapter), VexRiscv | Any (needs an adapter) |
+| Operations | 8×8 INT8 MACs, 42 TFLite operators | 8×8 to 32×32, 1–8 arrays, the same operators | 8×8 INT8 MACs, CNNs only |
 
-原本的共用記憶體版本（`npu_core.v`）保留不動，仍適合 Cyclone V 這種沒有硬核 CPU 的小系統。獨立版的核心是重新寫的，暫存器和運算結果與它相同。
+The original shared-memory version (`npu_core.v`) is unchanged and still suits small systems without a hard CPU, such as a Cyclone V. The core of the standalone version was rewritten; its registers and results are the same as the original's.
 
-## 2. 架構
+## 2. Architecture
 
 ```
- 主 CPU（ARM + Linux，或 RISC-V）
-   │ AXI4-Lite                                    ▲ 中斷
+ Host CPU (ARM + Linux, or RISC-V)
+   │ AXI4-Lite                                    ▲ interrupt
    ▼                                              │
-┌─ npu_cop ────────────────────────────────────────────────────┐
-│ npu_host 暫存器 ──► npu_cmd 命令清單                          │
+┌─ npu_cop ─────────────────────────────────────────────────────┐
+│ npu_host registers ──► npu_cmd command list                   │
 │                       │                                       │
 │        ┌──────────────┼── × CORES ────────────────────────┐   │
 │        │ npu_engine                                       │   │
-│        │   npu_loader ─► 權重緩衝區（兩半輪流）           │   │
-│        │   npu_seq ────► npu_pe_array（N×N）─► npu_post   │   │
-│        │        ▲ 讀 N bytes          寫 N bytes │        │   │
-│        │   npu_lbuf 晶片內緩衝區（KB，多 bank） ◄┘        │   │
+│        │   npu_loader ─► weight buffer (two halves)       │   │
+│        │   npu_seq ────► npu_pe_array (N×N) ─► npu_post   │   │
+│        │        ▲ reads N bytes     writes N bytes │      │   │
+│        │   npu_lbuf on-chip buffer (KB, banked)  ◄─┘      │   │
 │        └──────────────┬───────────────────────────────────┘   │
-│        npu_load_dma、npu_store_dma（各可排 8 個，前後重疊）   │
+│        npu_load_dma, npu_store_dma (8 queued each, overlap)   │
 └───────────────────────┬───────────────────────────────────────┘
-                        │ AXI4 master，XB bytes
+                        │ AXI4 master, XB bytes
                         ▼
-              DRAM：命令清單、權重、所有張量
+              DRAM: command lists, weights, all tensors
 ```
 
-| 模組 | 工作 |
+| Module | What it does |
 |---|---|
-| `npu_host` | AXI4-Lite 暫存器、中斷 |
-| `npu_cmd` | 讀取並依序執行命令清單 |
-| `npu_load_dma`、`npu_store_dma` | DRAM 和緩衝區之間的 2-D 搬運，任何對齊；前一筆的資料還在路上就先要求下一筆 |
-| `npu_lbuf` | 每個陣列自己的緩衝區，分成多個 bank，從任何 byte 位址存取 |
-| `npu_loader` | 算這個工作時，先載入下一個工作的權重和量化參數 |
-| `npu_seq` | 依序產生讀取位址，每 cycle N bytes |
-| `npu_pe_array` | N×N 乘法器、加法樹、累加器、深度卷積的視窗暫存器 |
-| `npu_post` | 重新量化、查表、結果 FIFO |
+| `npu_host` | AXI4-Lite registers, interrupt |
+| `npu_cmd` | Fetches the command list and executes it in order |
+| `npu_load_dma`, `npu_store_dma` | 2-D transfers between DRAM and the buffers, with any alignment; the next transfer is requested while the previous one's data is still on its way |
+| `npu_lbuf` | The buffer of each array, split into banks and accessible from any byte address |
+| `npu_loader` | While one job is computing, loads the weights and quantization parameters of the next |
+| `npu_seq` | Generates the read addresses in order, N bytes per cycle |
+| `npu_pe_array` | N×N multipliers, adder tree, accumulators, window registers for depthwise convolution |
+| `npu_post` | Requantization, table lookup, result FIFO |
 
-### 四項改良
+### The four improvements
 
-| 改良 | 做法 |
+| Improvement | How it works |
 |---|---|
-| 1. 深度卷積重複利用像素 | 核心寬 8、高 32 以內時，保留最近 7 個像素，每 cycle 算完一整列 |
-| 2. 讀寫分開，每 cycle N 個結果 | 運算讀取用一個 RAM 埠，寫回和 DMA 用另一個；`RQ` 個重新量化單元 |
-| 3. 運算時載入下一批權重 | 權重緩衝區分兩半輪流；一層分多塊時，同一份權重只載入一次 |
-| 4. 逐元素運算和複製加寬 | 每 cycle N 個，原本 2–4 個 |
+| 1. Depthwise convolution reuses pixels | For kernels up to 8 wide and 32 high, the last 7 pixels are kept, so a whole kernel row is computed per cycle |
+| 2. Separate reads and writes, N results per cycle | Reads for the computation use one RAM port; write-back and DMA use the other. There are `RQ` requantization units |
+| 3. The next weights load during computation | The two halves of the weight buffer take turns; when a layer is split into tiles, the same weights are loaded only once |
+| 4. Wider element-wise operations and copies | N per cycle, up from 2–4 |
 
-### 膨脹、轉置和長核卷積
+### Dilated, transposed and long-kernel convolution
 
-| 運算 | 做法 |
+| Operation | How it works |
 |---|---|
-| 膨脹卷積 | 硬體的位址產生器在列、行方向各有一個間距；只從 DRAM 載入會用到的列 |
-| 膨脹的深度卷積 | 間距為 d 的行分成 d 組輪流算，視窗暫存器仍可重複利用像素 |
-| 轉置卷積（步幅 s×s） | 拆成最多 s×s 組一般卷積，各自算輸出的一個相位，直接寫到正確的位置 |
-| 1-D 長核深度卷積 | 摺成每列 8 個 tap |
-| 切塊高度 | 驅動程式估算幾種高度的 cycle 數，取最快的 |
+| Dilated convolution | The hardware address generator has one spacing for rows and one for columns; only the rows that are used are loaded from DRAM |
+| Dilated depthwise convolution | With spacing d, the columns are split into d groups that are computed in turn, so the window registers can still reuse pixels |
+| Transposed convolution (stride s×s) | Split into up to s×s ordinary convolutions. Each one computes one phase of the output and writes it straight to its place |
+| 1-D depthwise convolution with a long kernel | Folded into rows of 8 taps |
+| Tile height | The driver estimates the cycles for several heights and takes the fastest |
 
-### 多個陣列怎麼分工（由驅動程式決定）
+### How several arrays share the work (decided by the driver)
 
-- 一般的層：每個陣列算不同的**列**，權重從 DRAM 讀一次，同時送到所有陣列。
-- 小圖、多通道的層：每個陣列算不同的**輸出通道**，各載入自己的權重。
-- 逐元素運算：每個陣列算不同的一段。複製只用第一個陣列，因為瓶頸在 DRAM。
+- Ordinary layers: each array computes different **rows**. The weights are read from DRAM once and sent to all arrays at the same time.
+- Layers with a small feature map and many channels: each array computes different **output channels** and loads its own weights.
+- Element-wise operations: each array computes a different section. Copies use only the first array, because DRAM is the bottleneck.
 
-## 3. 參數：改變整體大小
+## 3. Parameters: changing the overall size
 
-在 `npu_soc/rtl/cop/npu_cop.v` 最上層設定。**驅動程式在執行時從 CONFIG 暫存器讀出大小，不必重新編譯。**
+Set these at the top level, in `npu_soc/rtl/cop/npu_cop.v`. **The driver reads the size from the CONFIG registers at run time, so it does not have to be recompiled.**
 
-| 參數 | 意義 | 可用的值 | 預設 |
+| Parameter | Meaning | Allowed values | Default |
 |---|---|---|---|
-| `N` | 陣列邊長；每個陣列 N×N 個 MAC | 8、16、32 | 8 |
-| `CORES` | 陣列數 | 1–8 | 1 |
-| `RQ` | 每個陣列每 cycle 重新量化幾個結果 | N、N/2、N/4 | N |
-| `KB` | 每個陣列的緩衝區 | 2 的次方，64–1024 | 512 |
-| `WAW` | 權重緩衝區深度的 log2，每個字 N×N bytes | 見下 | 10（N=8），9（其他） |
-| `XB` | AXI 資料寬度（bytes） | 8、16、32，不超過 N | 8 |
-| `BANKS` | 緩衝區分幾個 bank | 2、4、8、16 | 4 |
-| `MAXB` | 一個 AXI burst 最多幾個字 | 1–128 | 16 |
-| `OST` | 每個方向最多幾個 burst 同時在路上 | 1–16 | 16 |
-| `PAW` | AXI 位址寬度 | 49–64 | 49 |
+| `N` | Side of the array; each array has N×N MACs | 8, 16, 32 | 8 |
+| `CORES` | Number of arrays | 1–8 | 1 |
+| `RQ` | Results each array requantizes per cycle | N, N/2, N/4 | N |
+| `KB` | Buffer of each array | Powers of 2, 64–1024 | 512 |
+| `WAW` | log2 of the weight buffer depth; each word is N×N bytes | See below | 10 (N=8), 9 (others) |
+| `XB` | AXI data width (bytes) | 8, 16, 32, not more than N | 8 |
+| `BANKS` | Number of banks in the buffer | 2, 4, 8, 16 | 4 |
+| `MAXB` | Maximum words in one AXI burst | 1–128 | 16 |
+| `OST` | Maximum bursts in flight in each direction | 1–16 | 16 |
+| `PAW` | AXI address width | 49–64 | 49 |
 
-**跑 TFLite 運算子的下限：** `KB` ≥ 16×N，`WAW` 至少讓權重緩衝區有 4096／N 個字（N=8 為 9，N=16 為 8，N=32 為 7）。更小的組態只適合測試硬體。不支援的組合在合成或模擬一開始就會停下來，不會做出錯的硬體。
+**Lower limits for running TFLite operators:** `KB` ≥ 16×N, and `WAW` must give the weight buffer at least 4096/N words (9 for N=8, 8 for N=16, 7 for N=32). Smaller configurations are only useful for testing the hardware. Unsupported combinations stop at the very start of synthesis or simulation, so they never produce faulty hardware.
 
-**`XB`=32（256-bit）比 Zynq UltraScale+ 的任何一個處理器埠都寬**（最寬 128-bit），中間要加寬度轉換，或直接接 FPGA 端的 DDR4 控制器。
+**`XB`=32 (256-bit) is wider than any processor port on Zynq UltraScale+** (128-bit at most). It needs a width converter in between, or a direct connection to a DDR4 controller in the FPGA fabric.
 
-所有 make 目標都接受這些參數，例如：
+Every make target accepts these parameters, for example:
 
 ```bash
 make npu-cop-test   N=16 CORES=4 KB=256 XB=16
 make npu-cop-models N=16 CORES=4 KB=256 XB=16
 ```
 
-## 4. 暫存器（32-bit，byte 位址）
+## 4. Registers (32-bit, byte addresses)
 
-| 位址 | 名稱 | 說明 |
+| Address | Name | Description |
 |---|---|---|
 | 0x00 | ID | `0x4E505543` |
-| 0x04 | CONFIG | [31:24] N，[23:16] WAW，[15:0] KB |
-| 0x08 | STATUS | [0] 忙碌，[1] 任一陣列，[2] 載入，[3] 儲存，[11:8] 錯誤碼。寫 1 = 中止 |
-| 0x0C | IRQ_ENABLE | [0] 完成，[1] SIGNAL 命令，[2] 錯誤 |
-| 0x10 | IRQ_STATUS | 同上，寫 1 清除 |
-| 0x14 | FENCE | 最後一個 SIGNAL 的值 |
-| 0x18／0x1C | LIST_LO／HI | 命令清單的實體位址，必須對齊 XB bytes（驅動程式用 64），否則回報錯誤 7 |
-| 0x20 | DOORBELL | 寫入清單長度（64-bit 字數）後開始。忙碌時寫入會被忽略 |
-| 0x24 | COUNT | 已執行的命令字數 |
-| 0x28／0x2C | CYCLES／CORE_CYCLES | 這份清單的總 cycle／至少一個陣列在忙的 cycle |
-| 0x30／0x34 | WORDS_IN／OUT | 讀／寫的 AXI 字數 |
-| 0x38 | CONFIG2 | [31:24] BANKS，[23:16] XB，[15:8] RQ，[7:0] CORES |
-| 0x3C | VERSION | 高 16 位元是介面版本，現在是 2。驅動程式不認得就不使用 NPU |
-| 0x40 + 16r | REGION r（0–3） | 基底低／高、大小低／高。基底可以從任何 byte 開始 |
-| 0x80 | AXI | [6:4] AxPROT，[3:0] AxCACHE，套用到所有傳輸。reset 後是 `0x23`；忙碌時寫入會被忽略 |
+| 0x04 | CONFIG | [31:24] N, [23:16] WAW, [15:0] KB |
+| 0x08 | STATUS | [0] busy, [1] any array, [2] load, [3] store, [11:8] error code. Write 1 = abort |
+| 0x0C | IRQ_ENABLE | [0] done, [1] SIGNAL command, [2] error |
+| 0x10 | IRQ_STATUS | Same bits, write 1 to clear |
+| 0x14 | FENCE | Value of the last SIGNAL |
+| 0x18 / 0x1C | LIST_LO / HI | Physical address of the command list. It must be aligned to XB bytes (the driver uses 64), otherwise error 7 is reported |
+| 0x20 | DOORBELL | Writing the list length (in 64-bit words) starts it. Ignored while busy |
+| 0x24 | COUNT | Command words executed |
+| 0x28 / 0x2C | CYCLES / CORE_CYCLES | Total cycles of this list / cycles in which at least one array was busy |
+| 0x30 / 0x34 | WORDS_IN / OUT | AXI words read / written |
+| 0x38 | CONFIG2 | [31:24] BANKS, [23:16] XB, [15:8] RQ, [7:0] CORES |
+| 0x3C | VERSION | The upper 16 bits are the interface version, currently 2. The driver does not use the NPU if it does not recognize the version |
+| 0x40 + 16r | REGION r (0–3) | Base low/high, size low/high. The base can start at any byte |
+| 0x80 | AXI | [6:4] AxPROT, [3:0] AxCACHE, applied to every transfer. `0x23` after reset; writes are ignored while busy |
 
-只接受整個 32-bit 的寫入，部分 byte 的寫入沒有作用。
+Only full 32-bit writes are accepted. Writes to some of the bytes have no effect.
 
-錯誤碼：1 不認識的命令，2 清單不完整，3 超出 region，4 讀取錯誤，5 寫入錯誤，6 被中止，7 清單沒有對齊。出錯後修正原因再敲 doorbell 即可，不需要 reset。
+Error codes: 1 unknown command, 2 incomplete list, 3 outside a region, 4 read error, 5 write error, 6 aborted, 7 list not aligned. After an error, fix the cause and ring the doorbell again; no reset is needed.
 
-**中止與 reset：** 中止會重置運算陣列，等已經送出的 burst 結束後再發錯誤中斷，所以參數錯到要算好幾小時的工作也停得下來。例外是 DRAM 完全不回應時：AXI 不允許半途放棄 burst，中止不會完成。這時要連同 AXI 路徑一起 reset。**NPU 忙碌時不能只 reset 它自己。**
+**Abort and reset:** an abort resets the arrays, waits for the bursts already sent to finish, and then raises the error interrupt. It can therefore stop even a job whose wrong parameters would keep it running for hours. The exception is DRAM that does not respond at all: AXI does not allow a burst to be abandoned halfway, so the abort never completes. In that case, reset the NPU together with the AXI path. **Never reset the NPU on its own while it is busy.**
 
-**Region：** 命令裡只有「region 編號 + 位移」，沒有實體位址；每次搬運都會檢查範圍。reset 後所有 region 大小為 0，所以主 CPU 沒開放的記憶體，NPU 的資料搬運碰不到。清單本身的位址不在檢查範圍內，在 Linux 上應只由核心驅動程式設定。
+**Regions:** commands contain only a region number and an offset, never a physical address, and every transfer is range-checked. After reset all regions have size 0, so the NPU's data transfers cannot reach memory that the host CPU has not opened. The address of the list itself is not covered by this check. On Linux only the kernel driver should set it.
 
-## 5. 命令清單（64-bit 一個字，[63:56] 是命令）
+## 5. Command list (64-bit words, [63:56] is the command)
 
-| 命令 | 內容 |
+| Command | Contents |
 |---|---|
 | 0 NOP | |
-| 1 REG | [47:40] 陣列，[36:32] 工作暫存器，[31:0] 值；等到能接下一個工作才寫。寫暫存器 0 = 啟動 |
-| 2 LOAD | 3 個字：region + 位移｜列數、每列長度、緩衝區位址｜[63:56] 陣列、兩邊的列間距 |
-| 3 STORE | 格式相同，方向相反 |
-| 4 WAIT | [47:40] 陣列；[0] 陣列閒置、[1] 載入完成、[2] 儲存完成、[3] 最後啟動的工作已開始運算、[4] 除最後一個以外的儲存都完成 |
-| 5 SIGNAL | 寫 FENCE，可選擇發中斷 |
-| 6 END | 等全部完成，再發完成中斷 |
+| 1 REG | [47:40] arrays, [36:32] job register, [31:0] value; waits until the next job can be accepted. Writing register 0 = start |
+| 2 LOAD | 3 words: region + offset \| number of rows, row length, buffer address \| [63:56] arrays, row spacing on both sides |
+| 3 STORE | Same format, opposite direction |
+| 4 WAIT | [47:40] arrays; [0] arrays idle, [1] loads done, [2] stores done, [3] the last started job has begun computing, [4] all stores except the last are done |
+| 5 SIGNAL | Writes FENCE, optionally raises an interrupt |
+| 6 END | Waits for everything to finish, then raises the done interrupt |
 
-- 「陣列」是位元遮罩，0 代表全部（STORE 是第一個）。一個 LOAD 可以同時送到多個陣列。
-- 每個陣列可以有一個工作在運算、下一個在等待；等待中的工作會先載入權重。
-- 工作暫存器 1 的旗標：[23] 沿用上一個工作的權重和參數，[24] 權重超過權重緩衝區的一半，[25] 深度卷積不使用視窗暫存器。
-- 旗標 [27]（逐元素運算）：第二個運算元只有暫存器 15 那麼長（N 的倍數），用完從頭再用；PReLU 的斜率表靠它一次做完。
-- 和膨脹、轉置有關的工作暫存器：13 = 上方｜左方補邊，28 = 列｜行的膨脹倍數，29 = 核心相鄰兩行的位址間距，30 = 輸出相鄰兩列的位址間距。
-- LOAD 和 STORE 各可排 8 個，**不會自動等待相依**，先後順序由 WAIT 決定。
+- "Arrays" is a bit mask; 0 means all of them (for STORE, the first one). One LOAD can send to several arrays at the same time.
+- Each array can have one job computing and one waiting. The waiting job loads its weights ahead of time.
+- Flags in job register 1: [23] reuse the previous job's weights and parameters, [24] the weights take more than half of the weight buffer, [25] do not use the window registers for depthwise convolution.
+- Flag [27] (element-wise operations): the second operand is only as long as register 15 (a multiple of N) and starts again from the beginning when it runs out. PReLU's slope table uses this to finish in one pass.
+- Job registers for dilation and transposition: 13 = padding top \| left, 28 = dilation of rows \| columns, 29 = address spacing between neighboring kernel columns, 30 = address spacing between neighboring output rows.
+- LOAD and STORE can each have 8 transfers queued. They do **not wait for dependencies automatically**; WAIT sets the order.
 
-## 6. 軟體
+## 6. Software
 
-`npu_cop.c` 提供和原本 `npu.c` 相同的 `npu.h` 介面，所以 TFLite Micro 的 42 種運算子不用改。換平台只要實作三個函式：
+`npu_cop.c` provides the same `npu.h` interface as the original `npu.c`, so the 42 TFLite Micro operators need no changes. Moving to a new platform takes three functions:
 
 ```c
-uint32_t cop_read(uint32_t reg);                                       /* 讀一個暫存器 */
-int cop_map(const void *p, uint32_t *region, uint64_t *offset);        /* 指標 → region + 位移；-1：NPU 碰不到 */
-int cop_run(const uint64_t *list, uint32_t words, uint32_t *cycles);   /* 敲 doorbell，等中斷；逾時要中止 */
+uint32_t cop_read(uint32_t reg);                                       /* read a register */
+int cop_map(const void *p, uint32_t *region, uint64_t *offset);        /* pointer → region + offset; -1: the NPU cannot reach it */
+int cop_run(const uint64_t *list, uint32_t words, uint32_t *cycles);   /* ring the doorbell, wait for the interrupt; must abort on a timeout */
 ```
 
-**已經寫好的平台：** Linux（核心驅動程式加 `/dev/npu0`）、FreeRTOS（Cortex-A53 和 Cortex-R5），都在 `npu_soc/os/`，比較和用法見 [npu_firmware.md](npu_firmware.md)。
+**Platforms already written:** Linux (kernel driver plus `/dev/npu0`) and FreeRTOS (Cortex-A53 and Cortex-R5), all in `npu_soc/os/`. For the comparison and how to use them, see [npu_firmware.md](npu_firmware.md).
 
-處理器的快取和 NPU 不一致時（例如 Cortex-R5），編譯時加 `-DCOP_NOT_COHERENT`。`cop_run()` 就要負責在執行前後清理清單讀寫的所有記憶體，另外要實作 `cop_send()`（不清快取的 `cop_run`）、`cop_clean()` 和 `cop_drop()`。
+If the processor's cache is not coherent with the NPU (on a Cortex-R5, for example), compile with `-DCOP_NOT_COHERENT`. `cop_run()` then has to clean and invalidate, before and after the run, all the memory that the list reads and writes. You also have to implement `cop_send()` (a `cop_run` without cache maintenance), `cop_clean()` and `cop_drop()`.
 
-應用程式要處理的兩件事：
+An application has to handle two things:
 
-- **開始時呼叫 `cop_ready()`。** 回傳 0 代表沒有 NPU、版本不合，或 NPU 碰不到驅動程式的資料。這時模型仍會算對，但全部由 CPU 執行，會很慢。
-- **硬體出錯時不能沿用那一幀。** 層與層之間的資料可能還在晶片內，CPU 接不下去。`npu_error()` 會維持 1，之後的運算都會拒絕執行，`Invoke()` 回報錯誤。呼叫 `npu_recover()` 後，整幀重算即可。
+- **Call `cop_ready()` at the start.** A return value of 0 means there is no NPU, the version does not match, or the NPU cannot reach the driver's data. The model still gives correct results, but the CPU does all the work, which is slow.
+- **Do not use a frame in which the hardware failed.** Data between layers may still be on the chip, so the CPU cannot take over. `npu_error()` stays at 1, every later operation refuses to run, and `Invoke()` reports an error. Call `npu_recover()` and compute the whole frame again.
 
-其他：
+Other points:
 
-- 大的張量由驅動程式自動切塊，不必改模型。
-- `npu_conv_t` 新增的欄位：`dil_h`、`dil_w`（膨脹），`up_h`、`up_w`（轉置卷積的步幅），`ring`、`ring_at`（輸入是環狀緩衝區）。
-- `npu_pin(p, n)` 把一塊常數留在晶片內，之後用到它的運算不再從 DRAM 讀，最多占緩衝區的 3/4。
-- `npu_batch(1)` … `npu_batch(0)` 把中間的工作放進同一份清單，可以巢狀。CPU 要讀結果或改輸入之前，一定要先呼叫 `npu_sync()`。TFLite 的運算子內部已經這樣做；自己寫的運算子也請照做，否則每個工作各送一份清單、各等一次中斷。
+- The driver splits large tensors into tiles automatically; the model does not have to change.
+- New fields in `npu_conv_t`: `dil_h`, `dil_w` (dilation), `up_h`, `up_w` (stride of a transposed convolution), `ring`, `ring_at` (the input is a ring buffer).
+- `npu_pin(p, n)` keeps a block of constants on the chip, so later operations that use it no longer read it from DRAM. It can take up to 3/4 of the buffer.
+- `npu_batch(1)` … `npu_batch(0)` puts the work in between into one list; these can be nested. Always call `npu_sync()` before the CPU reads a result or changes an input. The TFLite operators already do this. Do the same in your own operators, otherwise every job sends its own list and waits for its own interrupt.
 
-### 哪些工作還在 CPU 上
+### What still runs on the CPU
 
-NPU 做不了的形狀或型別，會自動改用 TFLite Micro 的參考運算。結果一樣正確，但慢很多，所以**換新模型時請先看有多少工作留在 CPU**：計數器 `npu::on_cpu` 記錄發生了幾次，測試程式也會在每種運算子後面印出 `N of them on the CPU`。
+Shapes and types that the NPU cannot handle fall back automatically to TFLite Micro's reference operators. The results are still correct but much slower, so **check how much work stays on the CPU whenever you bring in a new model**: the counter `npu::on_cpu` records how often this happened, and the test program prints `N of them on the CPU` after each type of operator.
 
-| 還在 CPU 的工作 | 建議 |
+| Still on the CPU | Advice |
 |---|---|
-| softmax 的一部分，layer normalization 的平方差和倒數平方根 | transformer 的主要瓶頸，下一步要做進硬體 |
-| 浮點、INT16、INT4 | 模型要完整轉成 INT8。TFLite 轉檔工具會把 ELU 留成浮點，請改用 ReLU |
-| 沿中間的軸廣播的加法和乘法、只平均中間一個軸、批次只有部分廣播的矩陣乘法 | 少見 |
-| 倍率不是整數的最近鄰放大、斜率隨列改變的 PReLU | 少見 |
-| 寬度超過 4,095 的轉置卷積；depth multiplier 大於 1，而且核心面積 × 輸入通道超過 4,096；超寬影像配上放不進權重緩衝區的濾波器 | 少見 |
+| Part of softmax; the squared difference and reciprocal square root in layer normalization | The main bottleneck for transformers; the next step is to move them into hardware |
+| Floating point, INT16, INT4 | Convert the model fully to INT8. The TFLite converter leaves ELU in floating point; use ReLU instead |
+| Additions and multiplications that broadcast along a middle axis, averages over just one middle axis, matrix multiplications in which only some batch dimensions are broadcast | Rare |
+| Nearest-neighbor resizing by a factor that is not an integer, PReLU whose slope changes from row to row | Rare |
+| Transposed convolution wider than 4,095; a depth multiplier above 1 when kernel area × input channels exceeds 4,096; very wide images combined with a filter that does not fit in the weight buffer | Rare |
 
-### 層與層之間的資料留在晶片內（`npu_fuse.h`）
+### Keeping data on the chip between layers (`npu_fuse.h`)
 
-`npu_fuse(1)` 之後，卷積、深度卷積、最大池化、逐元素運算、補通道和雙線性放大只會先記下來，等到有人需要結果時（`npu_sync()`）才一起排程：
+After `npu_fuse(1)`, convolution, depthwise convolution, max pooling, element-wise operations, channel padding and bilinear resizing are only recorded at first. They are scheduled together when someone needs a result (`npu_sync()`):
 
-1. **分組：** 盡量把連續的運算放進同一組，直到緩衝區放不下。
-2. **分工：** 同一組內，每個陣列固定負責每個張量的同一段列。下一層需要的相鄰列，看哪個便宜：各自多算幾列，或經 DRAM 交換。
-3. **放不下時：** 把大張量切成條，前後兩個運算輪流各算幾列；必要時把產生大張量的運算延後到它的讀者之前。
-4. **等待：** 排程器記錄陣列和 DMA 正在使用哪些位置，只在真的會衝突時才插入 WAIT，權重則提早最多兩個運算載入。
+1. **Grouping:** consecutive operations go into the same group until the buffer is full.
+2. **Dividing the work:** within a group, each array is responsible for the same section of rows in every tensor. When the next layer needs neighboring rows, the scheduler picks the cheaper option: each array computes a few extra rows, or the rows are exchanged through DRAM.
+3. **When it does not fit:** large tensors are cut into strips, and the operations before and after take turns computing a few rows each. If necessary, the operation that produces a large tensor is postponed until just before its reader.
+4. **Waiting:** the scheduler tracks which locations the arrays and the DMA are using and inserts a WAIT only where there would be a real conflict. Weights are loaded up to two operations ahead.
 
-`npu_dead(p, n)` 告訴驅動程式某個張量之後沒有人要讀，才能省掉寫回 DRAM。TFLite Micro 由 `npu_fuser.h` 從模型的圖自動算出，**不必改模型**；有控制流程（多個子圖）的模型會自動關閉。濾波器、bias 或 PReLU 斜率由其他運算子算出來的卷積不進佇列，直接執行。它靠 TFLite Micro 的 profiler 掛勾得知每個運算子的開始和結束，所以**編譯時不能定義 `TF_LITE_STRIP_ERROR_STRINGS`**，否則掛勾會消失、速度變慢；`npu_fuser.h` 會直接報編譯錯誤。
+`npu_dead(p, n)` tells the driver that nobody will read a tensor again, which is what makes it possible to skip writing it back to DRAM. For TFLite Micro, `npu_fuser.h` works this out from the model's graph, so **the model does not have to change**. It switches itself off for models with control flow (several subgraphs). Convolutions whose filter, bias or PReLU slope is computed by another operator are not queued but run directly. It relies on TFLite Micro's profiler hook to learn when each operator starts and ends, so **do not define `TF_LITE_STRIP_ERROR_STRINGS` when compiling**: the hook would disappear and everything would slow down. `npu_fuser.h` reports this as a compile error.
 
-`npu_replay(memory, words)` 給一塊記憶體存命令清單。同樣的運算和位址再來一次時直接重送，不重新排程，適合每幀都一樣的即時應用。手部的兩個模型共約 75 KB。
+`npu_replay(memory, words)` provides memory in which command lists are saved. When the same operations with the same addresses come again, the list is sent again without being rescheduled. This suits real-time applications in which every frame is the same. The two hand models together need about 75 KB.
 
-`npu_record(memory, words)` … `npu_record(0, 0)` 把中間所有的工作另存成命令清單，之後 `npu_repeat(memory)` 直接重送，連比對都省了。逐段推論的 `stream_record()` 就是用它（[npu_realtime.md](npu_realtime.md) 第 3 節）。中間不能有 CPU 要算的運算。
+`npu_record(memory, words)` … `npu_record(0, 0)` also saves all the work in between as a command list. After that, `npu_repeat(memory)` sends it again without even comparing the operations. `stream_record()` for streaming inference uses this ([npu_realtime.md](npu_realtime.md) section 3). No operation in between may need the CPU.
 
-**多個模型：** 同一個行程可以載入好幾個模型輪流執行，例如 palm 和 landmark。驅動程式的狀態只有一份，所以一個行程只能用一顆 NPU、由一個執行緒呼叫，`npu_pin()` 的常數也只有一塊。要用兩顆 NPU 時，各用一個行程或一顆處理器。
+**Several models:** one process can load several models and run them in turn, for example palm and landmark. The driver has only one copy of its state, so a process can use only one NPU, from one thread, and `npu_pin()` holds only one block of constants. To use two NPUs, use one process or one processor for each.
 
-**代價：** 一份清單會變得很長（palm 5.9 ms），期間不能插入別的工作。需要共用 NPU 的快任務時，請用另一顆 NPU，或不要開這項功能。
+**The cost:** a list can become very long (5.9 ms for palm), and no other work can be inserted while it runs. If a fast task has to share the NPU, use a second NPU or leave this feature off.
 
-CPU 要做的運算（softmax、轉置、layer normalization 等）會打斷分組，所以 transformer、LSTM 和時間序列模型目前沒有受益。
+Operations that the CPU has to do (softmax, transpose, layer normalization and so on) break up the groups, so transformers, LSTMs and time-series models do not benefit at present.
 
-## 7. 結果
+## 7. Results
 
-### 速度（RTL 模擬）
+### Speed (RTL simulation)
 
-單位是百萬 cycle；100 MHz 時，1 百萬 cycle = 10 ms。包含 DRAM 搬運（讀取延遲 40 cycle），**不含 CPU 上的工作**（softmax、layer normalization 等）。
+The unit is millions of cycles; at 100 MHz, 1 million cycles = 10 ms. DRAM transfers are included (40 cycles of read latency). **Work on the CPU is not included** (softmax, layer normalization and so on).
 
-| 模型 | 第 1 版 8×8 | **第 4 版 8×8** | 第 3 版 4 個 16×16 | **第 4 版 4 個 16×16** |
+| Model | Version 1, 8×8 | **Version 4, 8×8** | Version 3, four 16×16 | **Version 4, four 16×16** |
 |---|---|---|---|---|
-| MobileNetV3-Small | 4.16 | 2.09（1.99×） | 0.73 | 0.59（7.1×） |
-| MobileNetV2 | 10.70 | 6.33（1.69×） | 1.34 | 0.85（12.6×） |
-| EfficientNet-B0 | 23.47 | 12.47（1.88×） | 3.76 | 2.83（8.3×） |
-| MobileFaceNet | 16.27 | 4.89（3.33×） | 0.90 | 0.51（32.1×） |
-| MoveNet | 10.68 | 5.83（1.83×） | 1.51 | 0.88（12.2×） |
-| YOLOv8n 320 | 26.29 | 21.21（1.24×） | 3.28 | 2.63（10.0×） |
-| ResNet-50 224 | 79.09 | 69.08（1.14×） | 6.82 | 6.74（11.7×） |
-| Inception-v3 | 105.14 | 95.44（1.10×） | 8.63 | 8.77（12.0×） |
-| U-Net 96（轉置卷積 2×2） | 6.72 | 5.64（1.19×） | 0.60 | 0.60（11.3×） |
-| U-Net 128（MobileNetV2 骨幹，轉置卷積 3×3） | 26.99 | 11.41（2.36×） | 1.72 | 1.60（16.9×） |
-| DeepLab 192（膨脹卷積） | 22.96 | 12.06（1.90×） | 2.10 | 1.22（18.9×） |
-| TCN（256 步） | 1.40 | 0.74（1.90×） | 0.12 | 0.12（11.7×） |
-| ViT-Tiny 96 | 7.22 | 5.82（1.24×） | 1.71 | 1.71（4.2×） |
+| MobileNetV3-Small | 4.16 | 2.09 (1.99×) | 0.73 | 0.59 (7.1×) |
+| MobileNetV2 | 10.70 | 6.33 (1.69×) | 1.34 | 0.85 (12.6×) |
+| EfficientNet-B0 | 23.47 | 12.47 (1.88×) | 3.76 | 2.83 (8.3×) |
+| MobileFaceNet | 16.27 | 4.89 (3.33×) | 0.90 | 0.51 (32.1×) |
+| MoveNet | 10.68 | 5.83 (1.83×) | 1.51 | 0.88 (12.2×) |
+| YOLOv8n 320 | 26.29 | 21.21 (1.24×) | 3.28 | 2.63 (10.0×) |
+| ResNet-50 224 | 79.09 | 69.08 (1.14×) | 6.82 | 6.74 (11.7×) |
+| Inception-v3 | 105.14 | 95.44 (1.10×) | 8.63 | 8.77 (12.0×) |
+| U-Net 96 (transposed convolution 2×2) | 6.72 | 5.64 (1.19×) | 0.60 | 0.60 (11.3×) |
+| U-Net 128 (MobileNetV2 backbone, transposed convolution 3×3) | 26.99 | 11.41 (2.36×) | 1.72 | 1.60 (16.9×) |
+| DeepLab 192 (dilated convolution) | 22.96 | 12.06 (1.90×) | 2.10 | 1.22 (18.9×) |
+| TCN (256 steps) | 1.40 | 0.74 (1.90×) | 0.12 | 0.12 (11.7×) |
+| ViT-Tiny 96 | 7.22 | 5.82 (1.24×) | 1.71 | 1.71 (4.2×) |
 
-括號內是和第 1 版相比。4 個 16×16 用 128-bit AXI、每個陣列 256 KB。第 3 版的數字已含後來加的 PReLU 運算。
+The figures in brackets are relative to version 1. Four 16×16 means 128-bit AXI and 256 KB for each array. The version 3 figures include the PReLU operation that was added later.
 
-- **第 3 版到第 4 版（4 個 16×16）：** MobileNet 類、MoveNet、MobileFaceNet、DeepLab 快 1.2–1.8×，手部追蹤快 1.9–2.2×。41 個模型中 18 個快 5% 以上，其餘大多不變。變慢的只有 DenseNet-121（5%）和 Inception-v3（2%）。
-- **8×8 改善較小**（中位數 1.01×，最多 1.6×），因為它的瓶頸本來就是運算，不是 DRAM；最多慢 2%。
-- **DRAM 流量** 在 MobileNet 類、YOLOv8n、DeepLab 等模型少 35–87%，和其他主控端共用記憶體時更有利；ResNet 和 U-Net 128 只少 10–20%。
-- **大型 ResNet、Inception、DenseNet 改善有限：** ResNet-50 前幾層的殘差相加要同時留住兩個各 200 KB 的張量，256 KB 的緩衝區放不下；Inception 和 DenseNet 的串接（concat）會打斷分組。
+- **From version 3 to version 4 (four 16×16):** MobileNet-style models, MoveNet, MobileFaceNet and DeepLab are 1.2–1.8× faster, and hand tracking is 1.9–2.2× faster. Of 41 models, 18 gained more than 5% and most of the others did not change. Only DenseNet-121 (5%) and Inception-v3 (2%) became slower.
+- **8×8 improves less** (1.01× in the median, 1.6× at most), because its bottleneck was always computation, not DRAM. The largest slowdown is 2%.
+- **DRAM traffic** drops by 35–87% for MobileNet-style models, YOLOv8n, DeepLab and others, which helps even more when other bus masters share the memory. For ResNet and U-Net 128 it drops by only 10–20%.
+- **Large ResNet, Inception and DenseNet models improve little:** the residual additions in the first layers of ResNet-50 need two tensors of 200 KB each at the same time, which do not fit in a 256 KB buffer. In Inception and DenseNet, concatenation breaks up the groups.
 
-### 資源（Yosys 預估，未經 Vivado）
+### Resources (Yosys estimates, not from Vivado)
 
-| 組態 | MAC | LUT | FF | BRAM36 | DSP | 占 ZCU102（LUT／BRAM／DSP） |
+| Configuration | MACs | LUT | FF | BRAM36 | DSP | Share of ZCU102 (LUT / BRAM / DSP) |
 |---|---|---|---|---|---|---|
-| 第 1 版 8×8 | 64 | 8.7 K | 7.0 K | 146 | 74 | 3%／16%／3% |
-| **8×8（預設）** | 64 | 20.5 K | 12.9 K | 152 | 96 | 7%／17%／4% |
-| 1 個 16×16，512 KB，`XB=16` | 256 | 40.1 K | 29.6 K | 176 | 320 | 15%／19%／13% |
-| **4 個 16×16，各 256 KB，`XB=16`** | 1,024 | 145.8 K | 99.9 K | 448 | 1,280 | 53%／49%／51% |
-| 1 個 32×32，1,024 KB，`XB=32`、`RQ=8` | 1,024 | 72.9 K | 62.9 K | 392 | 1,056 | 27%／43%／42% |
+| Version 1, 8×8 | 64 | 8.7 K | 7.0 K | 146 | 74 | 3% / 16% / 3% |
+| **8×8 (default)** | 64 | 20.5 K | 12.9 K | 152 | 96 | 7% / 17% / 4% |
+| One 16×16, 512 KB, `XB=16` | 256 | 40.1 K | 29.6 K | 176 | 320 | 15% / 19% / 13% |
+| **Four 16×16, 256 KB each, `XB=16`** | 1,024 | 145.8 K | 99.9 K | 448 | 1,280 | 53% / 49% / 51% |
+| One 32×32, 1,024 KB, `XB=32`, `RQ=8` | 1,024 | 72.9 K | 62.9 K | 392 | 1,056 | 27% / 43% / 42% |
 
-- 第 5 版的修正沒有增加資源。
-- 8×8 的 LUT 約是第 1 版的 2.4 倍，主要花在加寬的資料路徑。8×8 用 `RQ=2` 可以省約 23% 的 LUT（第 2 版量測）。
-- **同樣 1,024 個 MAC，一個 32×32 的 LUT 只有 4 個 16×16 的一半，** 但小圖和深度卷積的使用率較低（[npu_utilization.md](npu_utilization.md)）。
-- ZCU104 放 4 個 16×16 時 BRAM 會超出（144%），32×32 也會（126%）。緩衝區必須改用 UltraRAM，這部分還沒做。
+- The fixes in version 5 did not add any resources.
+- 8×8 needs about 2.4 times as many LUTs as version 1, mostly for the wider data paths. `RQ=2` saves about 23% of the LUTs at 8×8 (measured on version 2).
+- **With the same 1,024 MACs, one 32×32 needs only half the LUTs of four 16×16,** but its utilization is lower for small feature maps and depthwise convolution ([npu_utilization.md](npu_utilization.md)).
+- On a ZCU104, four 16×16 need too much BRAM (144%), and so does 32×32 (126%). The buffers would have to move to UltraRAM, which has not been done yet.
 
-### 驗證
+### Verification
 
-標準答案都來自 TFLite Micro 的參考運算，要求逐位元相同。
+The reference results all come from TFLite Micro's reference operators, and the comparison must be bit-exact.
 
-| 測試 | 範圍 | 結果 |
+| Test | Scope | Result |
 |---|---|---|
-| 38 個 TFLite 模型，加上 PReLU 之後 | 8×8、4 個 16×16 | 全部相同 |
-| 10 個模型（第 2 版硬體） | 1 個 16×16、1 個 32×32、4 個 8×8 | 全部相同 |
-| 隨機運算 | 5 種大小共 11,500 個，含膨脹、轉置、長核、環狀輸入 | 0 個錯誤 |
-| 42 種運算子的隨機測試 | 8×8 共 2,387 個、4 個 16×16 共 1,487 個，其中 92–93% 由 NPU 執行 | 0 個錯誤 |
-| 時間序列模型逐段推論 | 4 個網路、2 種大小、多種 hop 長度和 DRAM 時序 | 和離線逐位元相同 |
-| 硬體測試 | 暫存器、中斷、搬運、隨機工作串流、AXI 錯誤，5 種大小 | 通過 |
-| 命令清單衝突檢查 | 上面每一份清單 | 沒有衝突 |
-| 故意植入的 50 個錯誤 | RTL 和驅動程式，其中 31 個是第 3 版新增 | 抓到 48 個；另 2 個不改變結果（一個只影響速度，一個只是拿掉多留的安全餘裕） |
+| 38 TFLite models, after PReLU was added | 8×8, four 16×16 | All identical |
+| 10 models (version 2 hardware) | One 16×16, one 32×32, four 8×8 | All identical |
+| Random operations | 11,500 in total at 5 sizes, including dilation, transposition, long kernels and ring-buffer inputs | 0 errors |
+| Random tests of the 42 operators | 2,387 at 8×8 and 1,487 at four 16×16, 92–93% of them run by the NPU | 0 errors |
+| Streaming inference of time-series models | 4 networks, 2 sizes, several hop lengths and DRAM timings | Bit-exact with offline inference |
+| Hardware tests | Registers, interrupts, transfers, random job streams, AXI errors, 5 sizes | Pass |
+| Conflict check of the command lists | Every list above | No conflicts |
+| 50 errors planted on purpose | RTL and driver; 31 of them were new in version 3 | 48 caught; the other 2 do not change the result (one only affects speed, one only removes an extra safety margin) |
 
-**第 4 版的驗證**
+**Verification of version 4**
 
-| 測試 | 範圍 | 結果 |
+| Test | Scope | Result |
 |---|---|---|
-| 38 個模型 + 11 個應用模型檔 | 8×8、4 個 16×16 | 全部逐位元相同 |
-| 隨機運算 | 5 種大小共 16,400 個 | 0 個錯誤 |
-| 42 種運算子的隨機測試 | 4 種大小，每種至少 1,787 個 | 0 個錯誤 |
-| 時間序列模型逐段推論 | 4 個網路、2 種大小 | 和離線逐位元相同 |
-| 原本的共用記憶體版 NPU | 8,911 個運算子測試（`make npu-test`） | 0 個錯誤 |
-| 隨機運算圖 | 分支、跳接、記憶體重複使用、就地運算、同一張量用不同形狀讀、隨機的緩衝區上限，5 種大小 | 1,000 個圖，0 個錯誤 |
-| 下一幀 | 同一個圖重跑，先把所有中間結果弄亂，再用存下的清單；另外改一個參數，確認不會用到舊清單 | 包含在上一列 |
-| 真實模型的第二幀（重送清單，`COP_FRAMES=2`） | 上面 49 個模型檔，兩種大小 | 全部相同；PC 版也跑同樣的幀數，因為含 LSTM 的模型每一幀的輸出會變 |
-| 記憶體和未定義行為檢查 | 4 個 16×16，9 個種子，每個 50 個圖（其中 3 個種子用最終版，6 個在加入重送清單之前） | 沒有發現問題 |
-| 故意植入的 56 個排程錯誤 | `npu_fuse.h` | 抓到 49 個（其中 7 個是互相重複的保護，要一起拿掉才會出錯）；6 個只影響速度或屬於到不了的保護；1 個太罕見，沒有測到 |
+| 38 models + 11 application model files | 8×8, four 16×16 | All bit-exact |
+| Random operations | 16,400 in total at 5 sizes | 0 errors |
+| Random tests of the 42 operators | 4 sizes, at least 1,787 for each | 0 errors |
+| Streaming inference of time-series models | 4 networks, 2 sizes | Bit-exact with offline inference |
+| The original shared-memory NPU | 8,911 operator tests (`make npu-test`) | 0 errors |
+| Random operator graphs | Branches, skip connections, memory reuse, in-place operations, one tensor read with different shapes, random buffer limits, 5 sizes | 1,000 graphs, 0 errors |
+| Next frame | Run the same graph again with the saved list after scrambling all intermediate results; also change one parameter to confirm that the old list is not used | Included in the row above |
+| Second frame of real models (lists sent again, `COP_FRAMES=2`) | The 49 model files above, two sizes | All identical; the PC version runs the same number of frames, because the output of models with an LSTM changes from frame to frame |
+| Memory and undefined-behavior checks | Four 16×16, 9 seeds with 50 graphs each (3 of the seeds on the final version, 6 before lists could be sent again) | No problems found |
+| 56 scheduling errors planted on purpose | `npu_fuse.h` | 49 caught (7 of them are redundant protections that only fail when removed together); 6 only affect speed or are protections for cases that cannot occur; 1 is so rare that the tests did not hit it |
 
-**第 4 版抓到的錯誤：** 隨機圖測試抓到兩個模型測試沒碰到的驅動程式錯誤，都已修正：就地運算時，舊張量剩餘的列會在新張量之後才寫回，把新資料蓋掉；放大倍率大時，工作表會超出陣列。測試產生器自己也有兩個錯誤（讀到陣列外、長度算錯），一度讓植入錯誤的結果看起來比實際好，修正後才重新計算上表。
+**Errors caught in version 4:** the random graphs found two driver errors that the model tests had not reached, both fixed. In in-place operations, the remaining rows of the old tensor were written back after the new tensor and overwrote the new data. With large resize factors, a work table ran past the end of its array. The test generator itself also had two errors (reading outside an array, a wrong length), which for a while made the planted-error results look better than they were. The table above was recalculated after fixing them.
 
-**過程中找到的真實錯誤（第 2、3 版）：** 輸出 INT32 原始值的工作結束時，重新量化管線裡的殘留會讓下一個工作多寫一筆。原本的測試每次只跑一個工作，所以抓不到；新加的「隨機工作串流」（重疊執行必須和逐一執行的結果相同）抓到後已修正。
+**Real errors found along the way (versions 2 and 3):** when a job that outputs raw INT32 values ended, leftovers in the requantization pipeline made the next job write one extra result. The original tests ran only one job at a time and could not catch this. The new "random job streams" (overlapping execution must give the same result as running the jobs one by one) caught it, and it is fixed.
 
-第 3 版另外抓到驅動程式的一個競爭：某一輪用到的陣列比前一輪少時，權重可能在被讀走之前就遭覆蓋。補上等待後已修正。
+Version 3 also revealed a race in the driver: when a round used fewer arrays than the previous one, weights could be overwritten before they had been read. A wait was added to fix it.
 
-另外，衝突檢查程式本身在 1,024 KB 緩衝區時曾經誤報（把 20-bit 位址當成有號數），硬體沒有錯；修正後重跑通過。
+In addition, the conflict checker itself once reported false errors with 1,024 KB buffers (it treated a 20-bit address as signed). The hardware was correct, and the tests passed after the checker was fixed.
 
-加 PReLU 後的隨機測試：5 種大小共 10,500 個運算，0 個錯誤；另外植入 7 個 PReLU 錯誤，全部抓到。過程中發現兩個問題並修正：分塊很小而通道很多時驅動程式會拒絕執行；測試程式遇到拒絕時沒有印出訊息就結束。
+Random tests after PReLU was added: 10,500 operations in total at 5 sizes, 0 errors; 7 further PReLU errors were planted and all were caught. Two problems were found and fixed on the way: the driver refused to run when tiles were very small and there were many channels, and the test program ended without a message when that happened.
 
-**第 5 版的驗證**（最終版本，全部重跑）
+**Verification of version 5** (the final version, everything run again)
 
-| 測試 | 範圍 | 結果 |
+| Test | Scope | Result |
 |---|---|---|
-| 39 個 TFLite 模型 | 8×8、4 個 16×16，單幀和連續兩幀 | 全部逐位元相同 |
-| 應用模型：手部追蹤、ECG、關節映射、1 kHz 時序網路 | 15 個模型檔，兩種大小，單幀和連續兩幀；另外時序網路每 1 ms 一次逐段跑 | 全部逐位元相同 |
-| 即時網路逐段推論 | 4 個網路和 1 個 depth multiplier 的特例，兩種大小 | 和離線逐位元相同；濾波器由其他運算子算出的模型會拒絕轉換並說明原因 |
-| 隨機運算 | 5 種大小共 8,800 個 | 0 個錯誤 |
-| 隨機運算圖（含下一幀重送） | 5 種大小共 3,040 個 | 0 個錯誤 |
-| 42 種運算子的隨機測試 | 5 種大小共 42,638 個，94% 由 NPU 執行，其餘是刻意測試的特殊情況 | 0 個錯誤 |
-| 速度 | 53 個模型檔，和檢查前的版本比較 | 變慢的最多 0.7%；含 LSTM、attention 或大量小矩陣的模型變快，最多 29% |
-| 共用記憶體版 NPU（用同一套運算子程式） | 4,500 個隨機運算、8,913 個運算子測試；整顆 SoC 用 RISC-V 韌體跑人臉偵測、8 個公開小模型和 17 個標準架構 | 全部逐位元相同 |
+| 39 TFLite models | 8×8, four 16×16, single frames and two consecutive frames | All bit-exact |
+| Application models: hand tracking, ECG, joint mapping, 1 kHz time-series network | 15 model files, two sizes, single frames and two consecutive frames; the time-series network also runs step by step, once per 1 ms | All bit-exact |
+| Streaming inference of real-time networks | 4 networks and 1 special case with a depth multiplier, two sizes | Bit-exact with offline inference; models whose filter is computed by another operator are refused with an explanation |
+| Random operations | 8,800 in total at 5 sizes | 0 errors |
+| Random operator graphs (including lists sent again for the next frame) | 3,040 in total at 5 sizes | 0 errors |
+| Random tests of the 42 operators | 42,638 in total at 5 sizes, 94% of them run by the NPU; the rest are special cases tested on purpose | 0 errors |
+| Speed | 53 model files, compared with the version before the review | The largest slowdown is 0.7%; models with LSTM, attention or many small matrices are faster, by up to 29% |
+| Shared-memory NPU (uses the same operator code) | 4,500 random operations, 8,913 operator tests; the whole SoC with RISC-V firmware runs face detection, 8 small public models and 17 standard architectures | All bit-exact |
 
-還沒驗證：Vivado 合成、時脈、上板、模型準確度，以及在這個版本上跑 LLM。
+Not verified yet: Vivado synthesis, clock speed, tests on a board, model accuracy, and running an LLM on this version.
 
-### 目前的限制
+### Current limits
 
-- 最大池化每 cycle 仍只算一個像素；全域平均池化沒有重複利用像素。
-- 核心寬度超過 8 或高度超過 32 的深度卷積走較慢的路徑。
+- Max pooling still computes only one pixel per cycle, and global average pooling does not reuse pixels.
+- Depthwise convolution with a kernel wider than 8 or higher than 32 takes a slower path.
 
-### 指令
+### Commands
 
 ```bash
-make npu-cop-test        # 一種大小的全部測試，約 2 分鐘
-make npu-cop-sizes       # 另外四種大小，約 10 分鐘
-make npu-cop-check       # 不必模擬的檢查：語法、搬運規則的數學證明，約 20 秒（需要 iverilog、yosys、z3）
-make npu-cop-netlist     # 用 Yosys 合成後的網表重跑測試，約 1 分鐘
-make npu-cop-shared      # 6 個模型輪流，途中注入硬體錯誤（要先跑過 npu-apps、npu-zoo、npu-arch）
-make npu-cop-models      # 39 個模型
-make npu-apps            # 手部追蹤、ECG、關節映射（npu_applications.md）
-make npu-two             # 視覺和 1 kHz 控制各用一顆 NPU，共用一個 DRAM
-make npu-stream          # 時間序列模型逐段推論，約 1 分鐘
-make npu-cop-estimate    # Yosys 資源預估和最長路徑
-make npu-utilization     # MAC 使用率
+make npu-cop-test        # all tests at one size, about 2 minutes
+make npu-cop-sizes       # four more sizes, about 10 minutes
+make npu-cop-check       # checks without simulation: lint, mathematical proof of the transfer rules, about 20 seconds (needs iverilog, yosys, z3)
+make npu-cop-netlist     # run the tests again on the netlist synthesized by Yosys, about 1 minute
+make npu-cop-shared      # 6 models in turn, with hardware errors injected on the way (run npu-apps, npu-zoo and npu-arch first)
+make npu-cop-models      # 39 models
+make npu-apps            # hand tracking, ECG, joint mapping (npu_applications.md)
+make npu-two             # one NPU for vision and one for 1 kHz control, sharing one DRAM
+make npu-stream          # streaming inference of time-series models, about 1 minute
+make npu-cop-estimate    # Yosys resource estimate and longest path
+make npu-utilization     # MAC utilization
 ```
 
-## 8. 全面檢查（第 5 版）
+## 8. Full review (version 5)
 
-之前的測試全部通過，但都是同一套方法。這次改用不同的工具、不同的使用方式和刻意的破壞，看原本的測試漏掉什麼。
+All earlier tests passed, but they all used the same approach. This review used different tools, different ways of using the NPU, and deliberate damage, to see what the original tests had missed.
 
-### 找到並修正的問題
+### Problems found and fixed
 
-| # | 問題 | 會發生什麼事 | 怎麼發現的 |
+| # | Problem | What would happen | How it was found |
 |---|---|---|---|
-| 1 | region 的基底沒有對齊 AXI 字時，位址算錯 | 讀寫到錯的位置，也可能讀到 region 之前的資料 | 新測試重現 |
-| 2 | 中止停不下參數錯誤的工作和很長的搬運 | NPU 卡住好幾小時，只能 reset | 新測試重現 |
-| 3 | 寫入的資料要等位址被接受後才送出 | 有些記憶體控制器要兩者同時出現才接受，雙方互等，永遠卡死 | 新的記憶體模型重現 |
-| 4 | 驅動程式沒有往上回報硬體錯誤 | 應用程式用到算錯的結果 | 注入錯誤重現 |
-| 5 | 同一個行程載入兩個模型就當掉 | palm + landmark 正是這種用法 | 新測試重現 |
-| 6 | 只持續一個 cycle 的 reset 會留下假的中斷旗標 | 驅動程式以為工作已經完成 | 隨機 reset 重現 |
-| 7 | 模型超過 24 種運算子時，排程器收不到通知 | 可能讀到還沒寫回 DRAM 的資料 | 讀程式 |
-| 8 | 驅動程式自己的陣列不一定在 NPU 碰得到的記憶體 | 在 Linux 上第一份清單就會失敗 | 讀程式 |
-| 9 | AxCACHE、AxPROT 寫死 | 不能用 ZCU102 上由硬體維持快取一致的埠 | 讀程式、查 AMD 文件 |
-| 10 | 只寫部分 byte 也被當成寫整個暫存器 | 寬度轉換器可能誤觸 doorbell | 讀程式 |
-| 11 | 沒有版本暫存器 | 新驅動程式配上舊的 bitstream 會默默算錯 | 讀程式 |
-| 12 | 命令清單沒有對齊時不會報錯 | 執行到錯的命令 | 讀程式 |
-| 13 | 不支援的參數組合沒有檢查 | 合成出錯的硬體 | 讀程式 |
-| 14 | 有一行宣告只在 SystemVerilog 合法 | 以舊標準讀 `.v` 檔的工具會拒絕 | Icarus Verilog 報錯 |
-| 15 | 有些運算子把每次搬運、每個小矩陣都單獨送一份命令清單 | 每份都要 CPU 處理一次中斷。transformer 一幀數千次、LSTM 三萬多次，在 Linux 上可能比運算本身還久 | 統計每幀送出的清單數 |
-| 16 | 運算換過順序後，排程器的一個欄位太大 | 只放大張量的一部分時，驅動程式拒絕執行，整次推論失敗。很少見，會回報錯誤，不會算錯 | 擴大隨機運算圖的測試 |
-| **17** | 濾波器或 PReLU 斜率由其他運算子算出來時，仍被當成常數 | **結果默默算錯，沒有任何錯誤訊息** | 讀程式，再做一個模型重現 |
-| 18 | 五種合法的形狀默默改由 CPU 執行：一次多張影像、輸入超過 4,096 個的全連接層、寬度超過 4,095 或一列放不進緩衝區的影像、depth multiplier 大於 1 的深度卷積、第一個運算元要轉置的矩陣乘法 | 結果正確，但很慢，也沒有提示 | 把隨機測試中留在 CPU 的案例全部列出來 |
-| 19 | 編譯時定義 `TF_LITE_STRIP_ERROR_STRINGS`（TFLite Micro 的發行版選項），排程器會默默關閉 | 手部追蹤重新找手的那一幀從 12.1 變成 25.5 ms | 讀程式，再量測 |
-| 20 | 即時逐段推論的轉換器（`stream_convert.cc`）：兩層以上的 depth multiplier 會拿到同一份濾波器；由其他運算子算出來的濾波器也被當成常數 | 轉出的網路會算錯，轉換時沒有提示（`run_stream.sh` 的比對抓得到） | 讀程式，再做兩個模型重現 |
+| 1 | Wrong addresses when a region's base was not aligned to an AXI word | Reads and writes in the wrong place, possibly reading data from before the region | Reproduced by a new test |
+| 2 | An abort could not stop a job with wrong parameters or a very long transfer | The NPU hangs for hours and only a reset helps | Reproduced by a new test |
+| 3 | Write data was sent only after the address had been accepted | Some memory controllers accept them only when both are present; each side waits for the other and everything locks up | Reproduced by a new memory model |
+| 4 | The driver did not report hardware errors to its caller | The application uses wrong results | Reproduced by injecting errors |
+| 5 | Loading two models in one process crashed | Palm + landmark is exactly this case | Reproduced by a new test |
+| 6 | A reset lasting only one cycle left a false interrupt flag | The driver believes the work is already done | Reproduced by random resets |
+| 7 | With more than 24 types of operator in a model, the scheduler was not notified | Data that has not been written back to DRAM may be read | Reading the code |
+| 8 | The driver's own arrays were not necessarily in memory that the NPU can reach | On Linux, the very first list would fail | Reading the code |
+| 9 | AxCACHE and AxPROT were hard-wired | The ZCU102 ports with hardware cache coherency could not be used | Reading the code and AMD's documentation |
+| 10 | Writing only some bytes was treated as writing the whole register | A width converter could ring the doorbell by accident | Reading the code |
+| 11 | There was no version register | A new driver with an old bitstream would silently give wrong results | Reading the code |
+| 12 | A command list that was not aligned was not reported | Wrong commands are executed | Reading the code |
+| 13 | Unsupported parameter combinations were not checked | Faulty hardware is synthesized | Reading the code |
+| 14 | One declaration was legal only in SystemVerilog | Tools that read `.v` files by the older standard reject it | Icarus Verilog reported an error |
+| 15 | Some operators sent a separate command list for every transfer and every small matrix | Each list costs the CPU one interrupt. That is thousands per frame for a transformer and more than thirty thousand for an LSTM, which on Linux could take longer than the computation itself | Counting the lists sent per frame |
+| 16 | After operations had been reordered, one field in the scheduler was too large | When only part of a tensor is resized, the driver refuses to run and the whole inference fails. This is rare, and it is reported rather than giving wrong results | A larger set of random operator graphs |
+| **17** | A filter or PReLU slope computed by another operator was still treated as a constant | **Silently wrong results, without any error message** | Reading the code, then a model that reproduced it |
+| 18 | Five valid shapes silently fell back to the CPU: several images at once, fully connected layers with more than 4,096 inputs, images wider than 4,095 or with a row that does not fit in the buffer, depthwise convolution with a depth multiplier above 1, matrix multiplication with a transposed first operand | Correct results, but slow and without any notice | Listing every random test case that stayed on the CPU |
+| 19 | Defining `TF_LITE_STRIP_ERROR_STRINGS` when compiling (an option for TFLite Micro release builds) silently switched the scheduler off | The hand-tracking frame that has to find the hand again went from 12.1 to 25.5 ms | Reading the code, then measuring |
+| 20 | The converter for real-time streaming inference (`stream_convert.cc`): two or more layers with a depth multiplier got the same filter, and a filter computed by another operator was also treated as a constant | The converted network gives wrong results, with no notice during conversion (the comparison in `run_stream.sh` does catch it) | Reading the code, then two models that reproduced it |
 
-第 1–6 項和第 15–20 項都先重現或量到，再確認修正後正常；其餘是讀程式或用工具找到的。這些測試都留在下面的指令裡，以後每次修改都會重跑。
+Items 1–6 and 15–20 were first reproduced or measured, then confirmed to be fixed. The others were found by reading the code or with a tool. All of these tests stay in the commands below and run again with every change.
 
-**第 15 項的修正：** 同一個運算子的工作現在合併成一份清單。模擬本來就不計 CPU 的中斷時間，所以之前的速度數字看不出這個問題。下表最後兩欄假設 Linux 每處理一次中斷要 20 µs，看它會讓 4 個 16×16 多花多少時間。後來在模擬的 ZCU102 上量到每份清單約 7 µs（[npu_firmware.md](npu_firmware.md)），所以實際影響約是表中的三分之一：
+**The fix for item 15:** the jobs of one operator are now merged into one list. The simulation never counted the CPU's interrupt time, so the earlier speed figures did not show this problem. The last two columns assume that Linux needs 20 µs for each interrupt and show how much time that would add at four 16×16. The figure later measured on the simulated ZCU102 was about 7 µs per list ([npu_firmware.md](npu_firmware.md)), so the real effect is about a third of what the table shows:
 
-| 模型 | 每幀的清單數，之前 | 現在 | 中斷多花的時間，之前 | 現在 |
+| Model | Lists per frame, before | Now | Time added by interrupts, before | Now |
 |---|---|---|---|---|
-| 找 R 波的 LSTM | 32,038 | 4,036 | +331% | +48% |
+| LSTM that finds R peaks | 32,038 | 4,036 | +331% | +48% |
 | ConvNeXt-Tiny | 22,690 | 283 | +319% | +5% |
-| Swin（縮小版） | 7,122 | 260 | +394% | +16% |
+| Swin (reduced) | 7,122 | 260 | +394% | +16% |
 | ViT-Tiny 96 | 1,895 | 333 | +221% | +40% |
 | DenseNet-121 | 1,032 | 253 | +20% | +5% |
 | EfficientDet-Lite0 | 770 | 38 | +40% | +2% |
-| 時序 transformer | 412 | 63 | +150% | +24% |
-| U-Net 96（最近鄰放大） | 265 | 13 | +61% | +3% |
+| Time-series transformer | 412 | 63 | +150% | +24% |
+| U-Net 96 (nearest-neighbor upsampling) | 265 | 13 | +61% | +3% |
 
-手部追蹤本來就只有 16 份，影響約 3%，沒有變。合併也讓上表多數模型的 NPU 時間變短：8×8 最多 4%，4 個 16×16 最多 18%（ConvNeXt-Tiny）。
+Hand tracking always had only 16 lists, an effect of about 3%, and did not change. Merging also shortens the NPU time of most models in the table: by up to 4% at 8×8 and up to 18% at four 16×16 (ConvNeXt-Tiny).
 
-**第 18 項的例子：** 12 導程、10 秒、500 Hz 的 EEGNet（`eegnet_12x5000`）約有 3,200 萬次乘加，原本第一層卷積、深度卷積和全連接層都在 CPU 上。現在全部由 NPU 執行，8×8 只要 7.3 ms，一幀 6 份清單，輸出逐位元相同。
+**An example for item 18:** EEGNet for 12 leads, 10 seconds at 500 Hz (`eegnet_12x5000`) has about 32 million multiply-accumulates. Its first convolution, its depthwise convolution and its fully connected layer used to run on the CPU. Now the NPU runs all of it: 7.3 ms at 8×8, 6 lists per frame, with bit-exact output.
 
-### 新增的檢查
+### Checks added
 
-| 檢查 | 做法 | 結果 |
+| Check | How | Result |
 |---|---|---|
-| 另一套工具怎麼理解這份 RTL | Yosys 把 RTL 轉成網表，再跑同一套逐位元測試 | 通過；沒有 latch，沒有組合迴路 |
-| 語法 | Icarus（Verilog-2005）、slang（Verilog-2005 和 SystemVerilog-2017）、Verilator | 0 個錯誤 |
-| 數學證明 | z3 證明搬運不會超出 region、不跨 4 KB 邊界、burst 不會太長、等待中的請求不會改變 | 對任何基底、長度、步距和時序都成立。`XB`=16 用實際的位寬證明（49-bit 位址），`XB`=8、32 用較窄的計數器 |
-| 任何時刻 reset 或中止 | 隨機的工作和搬運中途停下，再確認下一份清單正常；另外在一份短清單的每一個 cycle 各 reset 一次 | 通過 |
-| 開機時暫存器是任意值 | 模擬時用隨機初值 | 通過 |
-| AXI 規則 | 資料比位址先到、兩個 ID 的讀取交錯、隨機回壓；等待中的每個訊號都不能變 | 通過 |
-| 極端參數 | `MAXB` 1–128、`OST` 1–16、`BANKS` 2–16、`PAW` 64 | 通過 |
-| 多個模型輪流，途中注入硬體錯誤 | 6 個模型（手部兩個、ECG、1 kHz 時序網路、LSTM、transformer）隨機輪流，出錯後 `npu_recover()` 重算；另外用 5 個含 depth multiplier 或濾波器由其他運算子算出的模型再跑一次 | 8×8 共 220 幀、4 個 16×16 共 32 幀，全部正確。注入的 48 個錯誤都有回報，重算後結果正確 |
-| 沒有 NPU，或版本不符 | 同樣 6 個模型 | `cop_ready()` 回傳 0，全部由 CPU 執行，結果正確 |
-| 兩顆 NPU 共用一個 DRAM | 重播錄下來的命令清單 | 1 kHz 控制仍來得及，見 [npu_applications.md](npu_applications.md) 第 5 節 |
-| 程式碼涵蓋率 | 硬體測試執行到的 RTL 行數 | 98%；沒執行到的 7 行都是合成時才計算的常數函式，不是電路 |
-| CPU 太早讀寫資料 | 運算子開始時，輸入還沒算完（和真實模型一樣）；另外植入 12 個錯誤，大多是「少等一次」 | 抓到 10 個；另外 2 個不改變結果，因為清單結束時本來就會等 |
-| 第 18 項新增的驅動程式 | 植入 15 個錯誤 | 原本漏掉 2 個，補強測試後全部抓到 |
-| 記憶體和未定義行為 | 用檢查工具重跑隨機運算、運算圖和全部 42 種運算子（8×8） | NPU 的程式沒有問題；只修正兩支測試程式的亂數函式 |
-| 故意弄壞新的硬體功能 | 在中止、reset、位址對齊、寫入順序等處各植入一個錯誤 | 11 個全部抓到 |
-| 邏輯深度 | Yosys 網表上最長的路徑，粗估延遲 | 8×8 約 6.8 ns，16×16 和 32×32 約 7.3 ns，還不含擺放繞線的影響。100 MHz 有餘裕，更高的時脈要等 Vivado |
+| How a different set of tools understands this RTL | Yosys turns the RTL into a netlist, then the same bit-exact tests run on it | Pass; no latches, no combinational loops |
+| Syntax | Icarus (Verilog-2005), slang (Verilog-2005 and SystemVerilog-2017), Verilator | 0 errors |
+| Mathematical proof | z3 proves that transfers never leave the region or cross a 4 KB boundary, that bursts are never too long, and that a waiting request never changes | Holds for any base, length, stride and timing. Proved with the real bit widths for `XB`=16 (49-bit addresses) and with narrower counters for `XB`=8 and 32 |
+| Reset or abort at any moment | Random jobs and transfers are stopped halfway, then the next list must work; also one reset at every single cycle of a short list | Pass |
+| Registers hold arbitrary values at power-up | Simulation with random initial values | Pass |
+| AXI rules | Data arriving before the address, interleaved reads of two IDs, random back-pressure; no signal may change while it waits | Pass |
+| Extreme parameters | `MAXB` 1–128, `OST` 1–16, `BANKS` 2–16, `PAW` 64 | Pass |
+| Several models in turn, with hardware errors injected on the way | 6 models (the two hand models, ECG, the 1 kHz time-series network, LSTM, transformer) in random order, with `npu_recover()` and a rerun after each error; then again with 5 models that have a depth multiplier or a filter computed by another operator | 220 frames at 8×8 and 32 frames at four 16×16, all correct. All 48 injected errors were reported, and the reruns gave correct results |
+| No NPU, or a version mismatch | The same 6 models | `cop_ready()` returns 0, the CPU does all the work, and the results are correct |
+| Two NPUs sharing one DRAM | Recorded command lists are played back | 1 kHz control still meets its deadline, see [npu_applications.md](npu_applications.md) section 5 |
+| Code coverage | RTL lines executed by the hardware tests | 98%; the 7 lines not executed are all constant functions evaluated during synthesis, not circuits |
+| The CPU reads or writes data too early | When an operator starts, its input is not finished yet (as in a real model); 12 errors were also planted, mostly a missing wait | 10 caught; the other 2 do not change the result, because the end of a list always waits |
+| The driver code added for item 18 | 15 planted errors | 2 were missed at first; all were caught after the tests were strengthened |
+| Memory and undefined behavior | The random operations, the operator graphs and all 42 operators run again under checking tools (8×8) | No problems in the NPU code; only the random functions of two test programs were fixed |
+| Deliberate damage to the new hardware features | One error planted in each of abort, reset, address alignment, write ordering and so on | All 11 caught |
+| Logic depth | The longest path in the Yosys netlist, with a rough delay estimate | About 6.8 ns at 8×8 and about 7.3 ns at 16×16 and 32×32, before place and route. This leaves room at 100 MHz; higher clocks have to wait for Vivado |
 
-### 還留著的限制
+### Limits that remain
 
-- **一個行程一顆 NPU、一個執行緒。** 見第 6 節。
-- **DRAM 完全不回應時，中止不會完成。** 見第 4 節。
-- **ZCU104 要用 UltraRAM 才放得下 4 個 16×16，** 緩衝區的寫法要改，還沒做。
-- **還沒驗證：** Vivado 合成與時脈、上板、耗電、在這個版本上跑 LLM，以及模型在真實資料上的準確度（ECG 除外）。
+- **One process, one NPU, one thread.** See section 6.
+- **An abort does not complete if DRAM does not respond at all.** See section 4.
+- **A ZCU104 needs UltraRAM to fit four 16×16.** The buffer code would have to change, which has not been done yet.
+- **Not verified yet:** Vivado synthesis and clock speed, tests on a board, power, running an LLM on this version, and model accuracy on real data (except ECG).
 
-## 9. 接到 ZCU102（規劃，還沒做）
+## 9. Connecting to a ZCU102 (planned, not done yet)
 
 | npu_cop | ZCU102 |
 |---|---|
-| AXI4-Lite slave | PS 的 `M_AXI_HPM0`，經 SmartConnect |
-| AXI4 master（`XB`=16 時 128-bit） | PS 的 `S_AXI_HPC0`（處理器的 DDR4，快取一致）或 `S_AXI_HP0`（不一致），或 FPGA 端的 DDR4 控制器 |
-| `irq_o`（高電位有效，清除旗標後才放開） | `pl_ps_irq0`，在 Linux 設成 level-high |
-| `aclk`、`aresetn` | PS 的 `pl_clk0` 和對應的 reset；整個 NPU 只有一個時脈 |
+| AXI4-Lite slave | `M_AXI_HPM0` of the PS, through SmartConnect |
+| AXI4 master (128-bit with `XB`=16) | `S_AXI_HPC0` of the PS (the processor's DDR4, cache-coherent) or `S_AXI_HP0` (not coherent), or a DDR4 controller in the FPGA fabric |
+| `irq_o` (active high, released only when the flag is cleared) | `pl_ps_irq0`, set to level-high in Linux |
+| `aclk`, `aresetn` | `pl_clk0` of the PS and its reset; the whole NPU has a single clock |
 
-### 快取一致性
+### Cache coherency
 
-ARM 寫完資料後，資料可能還在快取裡，NPU 從 DRAM 會讀到舊的。兩種做法：
+After the ARM writes data, the data may still be in the cache, and the NPU would read the old data from DRAM. There are two ways to handle this:
 
-| | HP 埠 | HPC 埠（建議先試） |
+| | HP port | HPC port (try this first) |
 |---|---|---|
-| 誰負責一致 | 軟體：敲 doorbell 前 flush，中斷後 invalidate | 硬體（CCI-400） |
-| 暫存器 0x80 | 維持 `0x23` | 寫入 `0x2B`（非安全、可快取） |
-| Linux 設定 | 一般的 DMA API | 裝置樹加 `dma-coherent`；另外要在開機映像檔中，趁處理器還在 reset 時把 `0xFF41A040` 寫成 `0x3`，之後才寫沒有用 |
+| Who keeps it coherent | Software: flush before the doorbell, invalidate after the interrupt | Hardware (CCI-400) |
+| Register 0x80 | Leave at `0x23` | Write `0x2B` (non-secure, cacheable) |
+| Linux settings | The ordinary DMA API | Add `dma-coherent` to the device tree. The boot image must also write `0x3` to `0xFF41A040` while the processors are still in reset; writing it later has no effect |
 
-HPC 這一欄依據 AMD 在 ZCU102 上測過的範例，我們還沒有在實機上試過。用 HP 埠時，Linux 會把 NPU 的緩衝區設成不快取，CPU 的工作會慢很多（[npu_firmware.md](npu_firmware.md) 第 2 節）。TFLite Micro 的張量只對齊 16 bytes，快取線是 64 bytes，用 HP 埠時相鄰張量可能共用同一條快取線，所以 HPC 埠比較不容易出錯。
+The HPC column follows an example that AMD tested on a ZCU102. We have not tried it on real hardware. With the HP port, Linux makes the NPU's buffers uncached, which slows the CPU's work down considerably ([npu_firmware.md](npu_firmware.md) section 2). TFLite Micro aligns tensors to only 16 bytes while a cache line is 64 bytes, so with the HP port neighboring tensors can share a cache line. The HPC port is therefore less error-prone.
 
-### Linux 端（已寫好：`npu_soc/os/linux`）
+### On Linux (written: `npu_soc/os/linux`)
 
-1. **記憶體：** 核心驅動程式配置連續的 DMA 記憶體並設成 region，程式用 `mmap()` 取得。張量的 arena、權重和命令清單放在其中一塊；驅動程式自己的資料用 `-DNPU_DMA_SECTION` 集中在 `npu_dma` 區段，啟動時換成另一塊 DMA 記憶體。
-2. **順序：** 敲 doorbell 用 `writel()`，讀狀態用 `readl()`，兩者都含必要的記憶體屏障。
-3. **中斷：** 預設直接睡眠等中斷。`poll_us` 可以先輪詢一段時間再睡眠。
-4. **逾時：** 超過時限就中止，等 NPU 變成閒置才回傳；停不下來時不再接受工作，也不釋放記憶體。
-5. **保護：** 一次只有一個程式能開啟 `/dev/npu0`。程式寫的清單只能碰到自己的緩衝區，由硬體檢查。
-6. **裝置樹：** `npu_cop.dtso`，相容字串 `edge-npu,npu-cop`。
+1. **Memory:** the kernel driver allocates contiguous DMA memory and sets it up as regions; the program gets it with `mmap()`. The tensor arena, the weights and the command lists go into one block. The driver's own data is collected in the `npu_dma` section with `-DNPU_DMA_SECTION` and replaced by another block of DMA memory at startup.
+2. **Ordering:** the doorbell uses `writel()` and status reads use `readl()`; both include the memory barriers that are needed.
+3. **Interrupts:** by default the driver sleeps until the interrupt. `poll_us` makes it poll for a while before it sleeps.
+4. **Timeout:** after the time limit it aborts, and returns only when the NPU is idle. If the NPU cannot be stopped, the driver accepts no more work and does not free the memory.
+5. **Protection:** only one program at a time can open `/dev/npu0`. The lists it writes can only reach its own buffers, which the hardware checks.
+6. **Device tree:** `npu_cop.dtso`, compatible string `edge-npu,npu-cop`.
 
-### 快迴圈放在 Cortex-R5 時（已寫好：`npu_soc/os/freertos`）
+### When the fast loop runs on a Cortex-R5 (written: `npu_soc/os/freertos`)
 
-[npu_applications.md](npu_applications.md) 建議 1 kHz 控制用另一顆 NPU，由 R5 驅動。
+[npu_applications.md](npu_applications.md) recommends a second NPU for 1 kHz control, driven by the R5.
 
-- **記憶體：** 程式約 416 KB（含 TFLite Micro 和所有測試模型的運算子），NPU 驅動程式的靜態資料 291 KB，都放在 DDR。FreeRTOS、中斷處理、逐段推論引擎和它們的堆疊放在 TCM（約 29 KB），不會被別的工作擠出快取。
-- **快取：** R5 的快取不會自動和 NPU 保持一致，由韌體依每份清單的內容清理。每個 hop 都一樣的即時迴圈只需清輸入和輸出，約 1 µs。
-- **時鐘：** R5 用處理器的 cycle 計數器計時。處理器睡眠（`wfi`）時計數器可能停住，所以閒置時不睡眠；開機時會和計時器中斷互相核對，不吻合就停下來。
+- **Memory:** the program is about 416 KB (including TFLite Micro and the operators for all test models), and the static data of the NPU driver is 291 KB. Both are in DDR. FreeRTOS, interrupt handling, the streaming inference engine and their stacks are in TCM (about 29 KB), so other work cannot push them out of the cache.
+- **Cache:** the R5's cache is not kept coherent with the NPU automatically. The firmware cleans and invalidates it according to the contents of each list. A real-time loop in which every hop is the same only needs this for its input and output, which takes about 1 µs.
+- **Clock:** the R5 uses the processor's cycle counter to measure time. The counter may stop while the processor sleeps (`wfi`), so it does not sleep when idle. At startup the counter is checked against the timer interrupt, and the firmware stops if they do not agree.
 
-## 10. 和 beamforming 的關係
+## 10. Relation to beamforming
 
-獨立化之後，beamforming 可以做成**另一個**同樣形式的運算單元：自己的暫存器、DMA 和中斷，經 DRAM 把結果交給 NPU。兩者互不影響，也能分開驗證。NPU 本身只算 INT8，不能直接做 beamforming。
+Now that the NPU is standalone, beamforming can become **another** unit of the same kind, with its own registers, DMA and interrupt, passing its results to the NPU through DRAM. The two do not affect each other and can be verified separately. The NPU itself only computes INT8 and cannot do beamforming directly.
 
-## 11. 下一步
+## 11. Next steps
 
-1. 用 Vivado 對 ZCU102 合成，確認時脈和資源。
-2. 讓 Linux 和 Cortex-R5 交換資料（共用記憶體加處理器間中斷），見 [npu_firmware.md](npu_firmware.md) 第 8 節。
-3. 目前只合併同一個運算子內的工作。不需要 CPU 的相鄰運算子也可以共用一份清單，transformer 的中斷還能再減少。
-4. 把層與層留在晶片內的做法擴大到串接（concat）、平均池化和時間序列的逐段推論。
-5. 用更寬或兩個 AXI 埠提高 DRAM 頻寬。
-6. 把 softmax、layer normalization 做進硬體。
+1. Synthesize for the ZCU102 with Vivado to confirm the clock speed and resources.
+2. Let Linux and the Cortex-R5 exchange data (shared memory plus inter-processor interrupts), see [npu_firmware.md](npu_firmware.md) section 8.
+3. At present only the jobs within one operator are merged. Neighboring operators that do not need the CPU could also share a list, which would reduce the interrupts of transformers further.
+4. Extend on-chip data between layers to concatenation, average pooling and streaming inference of time series.
+5. Raise the DRAM bandwidth with a wider AXI port or a second one.
+6. Move softmax and layer normalization into hardware.
 
-## 檔案
+## Files
 
-| 檔案 | 內容 |
+| File | Contents |
 |---|---|
-| `npu_soc/rtl/cop/` | 獨立版的全部 RTL，最上層是 `npu_cop.v` |
-| `npu_soc/rtl/npu_requant.v` | 重新量化單元，和原本的核心共用 |
-| `npu_soc/sw/npu_cop.c`、`npu_cop.h` | 驅動程式 |
-| `npu_soc/sw/npu_fuse.h`、`npu_fuser.h` | 層與層之間留在晶片內的排程、從 TFLite 模型取得張量的壽命 |
-| `npu_soc/sim/cop_model.h`、`cop_check.h` | AXI 記憶體模型、命令清單的衝突檢查 |
-| `npu_soc/sim/tb_cop.cpp`、`tb_npu.cpp`、`tb_kernels.cpp`、`cop_host.cc` | 測試，以及以 PC 當主 CPU 跑模型 |
-| `npu_soc/sw/stream.c`、`npu_soc/model/stream_convert.cc` | 時間序列模型的逐段推論引擎、轉檔程式 |
-| `npu_soc/sim/cop_config.sh`、`test_cop.sh` | 大小參數、一種大小的全部測試 |
-| `npu_soc/sim/check_rtl.sh`、`test_netlist.sh` | 語法和形式證明、合成後網表的測試 |
-| `npu_soc/sim/shared_test.cc`、`run_shared.sh` | 多個模型輪流、注入硬體錯誤、沒有 NPU 時的行為 |
-| `npu_soc/sim/two_npus.cc`、`run_two.sh` | 兩顆不同大小的 NPU 共用一個 DRAM |
-| `npu_soc/soc/estimate_yosys.py`、`netlist_depth.py` | 資源預估、最長路徑 |
+| `npu_soc/rtl/cop/` | All RTL of the standalone version; the top level is `npu_cop.v` |
+| `npu_soc/rtl/npu_requant.v` | Requantization unit, shared with the original core |
+| `npu_soc/sw/npu_cop.c`, `npu_cop.h` | Driver |
+| `npu_soc/sw/npu_fuse.h`, `npu_fuser.h` | Scheduler that keeps data on the chip between layers; derives tensor lifetimes from a TFLite model |
+| `npu_soc/sim/cop_model.h`, `cop_check.h` | AXI memory model, conflict check for the command lists |
+| `npu_soc/sim/tb_cop.cpp`, `tb_npu.cpp`, `tb_kernels.cpp`, `cop_host.cc` | Tests, and running models with the PC as the host CPU |
+| `npu_soc/sw/stream.c`, `npu_soc/model/stream_convert.cc` | Streaming inference engine and converter for time-series models |
+| `npu_soc/sim/cop_config.sh`, `test_cop.sh` | Size parameters, all tests at one size |
+| `npu_soc/sim/check_rtl.sh`, `test_netlist.sh` | Lint and formal proof, tests of the synthesized netlist |
+| `npu_soc/sim/shared_test.cc`, `run_shared.sh` | Several models in turn, injected hardware errors, behavior without an NPU |
+| `npu_soc/sim/two_npus.cc`, `run_two.sh` | Two NPUs of different sizes sharing one DRAM |
+| `npu_soc/soc/estimate_yosys.py`, `netlist_depth.py` | Resource estimate, longest path |

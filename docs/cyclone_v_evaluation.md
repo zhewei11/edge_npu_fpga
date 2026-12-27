@@ -1,194 +1,194 @@
-# 移植評估：X-HEEP + NVDLA nv_small 改用 Cyclone V（5CEFA9F23I7N）
+# Porting study: moving X-HEEP + NVDLA nv_small to a Cyclone V (5CEFA9F23I7N)
 
-> 範圍：把目前的 ZCU104 版本移到「Cyclone V mini board」（5CEFA9F23I7N）上，評估可行性與工作量。
-> 資料來源：
-> - Yosys 0.71 `synth_intel_alm -family cyclonev` 合成本 repo 的 RTL，NVDLA 與 X-HEEP 分開合成：
+> Scope: whether the present ZCU104 version can move to a "Cyclone V mini board" (5CEFA9F23I7N), and how much work that would be.
+> Sources:
+> - This repository's RTL synthesized with Yosys 0.71 `synth_intel_alm -family cyclonev`, NVDLA and X-HEEP separately:
 >   - `make fpga-estimate-cv`
 >   - `make fpga-estimate-xheep`
-> - `build/dla_image/dla_image.json` 的記憶體用量。
-> - ZCU104 版的 L2/L3 模擬數據。
+> - Memory use from `build/dla_image/dla_image.json`.
+> - L2/L3 simulation data of the ZCU104 version.
 >
-> **尚未取得板子的電路圖，也還沒跑 Quartus。** ALM 數字是 Yosys 預估：Yosys 不做 ALM 打包，對映出的 LUT 也通常比 Quartus 自己合成多，請以 ±20% 看待。
+> **We do not have the board's schematic yet, and Quartus has not been run.** The ALM figures are Yosys estimates: Yosys does not pack ALMs, and it usually maps to more LUTs than Quartus's own synthesis, so read them as ±20%.
 >
-> 評估日期：2026-12-15。
+> Evaluated on 2026-12-15.
 
-> **2026-12-22 更新：** Cyclone V 建議改用 `npu_soc/`（LiteX + VexRiscv + NPU），約占 6–7% ALM，人臉偵測不需要外部 DRAM，見 [litex_npu_evaluation.md](litex_npu_evaluation.md)。以下是沿用 X-HEEP + NVDLA 時的評估。
+> **Update, 2026-12-22:** for a Cyclone V we now recommend `npu_soc/` (LiteX + VexRiscv + NPU) instead. It takes about 6–7% of the ALMs, and face detection needs no external DRAM; see [litex_npu_evaluation.md](litex_npu_evaluation.md). What follows is the study for keeping X-HEEP + NVDLA.
 
-## 1. 結論
+## 1. Conclusion
 
-| 項目 | 判斷 | 說明 |
+| Item | Assessment | Explanation |
 |---|---|---|
-| 邏輯（ALM） | **目前的配置放不下；精簡 X-HEEP 後落在邊緣** | 估計值：<br>• 目前配置約 110–140 K ALM，是晶片 113,560 的 97–124%<br>• 拿掉用不到的周邊後約 86–120 K（76–106%）<br>是否放得下，要等 Quartus 結果才能確定 |
-| 晶片內記憶體 | **張量記憶體放不下** | 需要 1.94 MB，整顆晶片的 M10K 只有 1,220 塊，約 1.19 MiB |
-| 外部記憶體 | **必要條件** | 板上要有 DDR3 或 SDRAM（≥ 4 MB）；沒有的話，完整 MTCNN 無法照現在的方式執行 |
-| DSP、M10K、FF | 足夠 | 依序約 50/342、約 470/1,220、約 30% |
-| 時脈 | 須降低 | -7 速度等級：NVDLA 規劃 50 MHz（ZCU104 為 100 MHz），CPU 20 MHz |
-| 整幀時間 | 與 ZCU104 版同一量級 | ZCU104 模擬為 2.07 s。Cyclone V 預估：<br>• 搭 DDR3 約 1.9–2.3 s<br>• 搭 SDRAM 約 2.1–2.9 s<br>瓶頸仍是 CPU |
-| 工具 | Quartus Prime Lite（免費） | 只能在 Windows／Linux x86-64 上執行；X-HEEP 要先用 sv2v 轉成 Verilog（已驗證可轉） |
+| Logic (ALMs) | **The present configuration does not fit; with a reduced X-HEEP it is borderline** | Estimates:<br>• The present configuration needs about 110–140 K ALMs, 97–124% of the chip's 113,560<br>• Without the peripherals that are not needed, about 86–120 K (76–106%)<br>Only Quartus can show whether it fits |
+| On-chip memory | **The tensor memory does not fit** | It needs 1.94 MB, while the whole chip has only 1,220 M10K, about 1.19 MiB |
+| External memory | **Required** | The board needs DDR3 or SDRAM (≥ 4 MB); without it, the complete MTCNN cannot run the way it does now |
+| DSP, M10K, FF | Sufficient | About 50/342, about 470/1,220 and about 30%, in that order |
+| Clocks | Have to be lowered | Speed grade -7: NVDLA is planned at 50 MHz (100 MHz on the ZCU104), the CPU at 20 MHz |
+| Time per frame | The same order of magnitude as on the ZCU104 | The ZCU104 simulation gives 2.07 s. Estimates for the Cyclone V:<br>• With DDR3, about 1.9–2.3 s<br>• With SDRAM, about 2.1–2.9 s<br>The CPU remains the bottleneck |
+| Tools | Quartus Prime Lite (free) | Runs only on Windows/Linux x86-64; X-HEEP first has to be converted to Verilog with sv2v (verified to work) |
 
-**建議：先過一道決策關卡，再投入硬體工作。**
+**Recommendation: pass one decision point before investing in hardware work.**
 
-1. 精簡 X-HEEP 配置（第 3 節）。
-2. 在 Windows／Linux 上用 Quartus Lite 跑一次合成與 Fitter（腳位可先設為 virtual pin）。
-3. 確認 ALM 使用率低於約 85% 之後，才開始做外部記憶體橋接與板級移植。
+1. Reduce the X-HEEP configuration (section 3).
+2. Run synthesis and the Fitter once with Quartus Lite on Windows/Linux (the pins can be virtual pins for now).
+3. Start on the external memory bridge and the board port only after ALM utilization is confirmed to be below about 85%.
 
-如果放不下，就要換更大的 FPGA（Cyclone V 家族最大就是 113,560 ALM 這一級），或留在 ZCU104。
+If it does not fit, you need a larger FPGA (113,560 ALMs is the largest size in the Cyclone V family) or have to stay on the ZCU104.
 
-## 2. 晶片比較
+## 2. Comparison of the chips
 
-| 項目 | ZCU104（XCZU7EV-2） | 5CEFA9F23I7N（Cyclone V E A9） |
+| Item | ZCU104 (XCZU7EV-2) | 5CEFA9F23I7N (Cyclone V E A9) |
 |---|---|---|
-| 邏輯 | 230,400 LUT6 | 113,560 ALM（301 K LE） |
-| 暫存器 | 460,800 | 454,240 |
-| 區塊記憶體 | 312 × BRAM36（11 Mb）＋ 96 × URAM288（27 Mb） | 1,220 × M10K（12.2 Mb）＋ MLAB 1.7 Mb |
-| DSP | 1,728 × DSP48E2 | 342 個 variable-precision DSP block（各可做 1 個 27×27、2 個 18×18 或 3 個 9×9） |
-| 速度等級 | -2 | -7（I = 工業級溫度，-40～100 °C） |
-| 封裝 I/O | — | F23 = 484-ball FBGA，最多 224 個使用者 I/O |
-| 處理器硬核 | 有（本專案沒用） | 無（E 系列） |
+| Logic | 230,400 LUT6 | 113,560 ALM (301 K LE) |
+| Registers | 460,800 | 454,240 |
+| Block memory | 312 × BRAM36 (11 Mb) + 96 × URAM288 (27 Mb) | 1,220 × M10K (12.2 Mb) + 1.7 Mb of MLAB |
+| DSP | 1,728 × DSP48E2 | 342 variable-precision DSP blocks (each can do one 27×27, two 18×18 or three 9×9) |
+| Speed grade | -2 | -7 (I = industrial temperature, -40–100 °C) |
+| Package I/O | — | F23 = 484-ball FBGA, up to 224 user I/Os |
+| Hard processor | Yes (not used in this project) | No (E series) |
 
-同一份 RTL 在兩邊用 Yosys 合成後換算：**1 個 Xilinx LUT6 約等於 0.63–0.80 個 ALM**。換算依據如下：
+Synthesizing the same RTL for both with Yosys gives this conversion: **1 Xilinx LUT6 is about 0.63–0.80 ALMs**. It is based on:
 
-| 區塊 | UltraScale+ | Cyclone V |
+| Block | UltraScale+ | Cyclone V |
 |---|---|---|
 | NVDLA | 94.5 K LUT | 60–76 K ALM |
 | X-HEEP | 70.7 K LUT | 44–54 K ALM |
 
-照這個比例，A9 的邏輯容量大約相當於 ZCU104 的 60–80%；而 ZCU104 版的設計本身就用掉約 73%。
+At this ratio, the logic capacity of the A9 is roughly 60–80% of the ZCU104's, and the ZCU104 version of the design already uses about 73% of that board.
 
-## 3. 資源預估
+## 3. Resource estimate
 
-| 區塊 | ALM | FF | M10K | MLAB | DSP block | 依據 |
+| Block | ALM | FF | M10K | MLAB | DSP blocks | Basis |
 |---|---|---|---|---|---|---|
-| NVDLA nv_small | 60–76 K | 93.1 K | 194 | 308 | 約 45 | `make fpga-estimate-cv` |
-| X-HEEP（cv32e40p）＋ NVDLA 膠合邏輯 | 44–54 K | 32.8 K | 0 | 141 | 約 5 | `make fpga-estimate-xheep` |
-| X-HEEP SRAM 256 KiB | — | — | 256 | — | — | 8 × 32 KiB，每塊 M10K 以 256×32 使用 |
-| MLAB 占用的 LAB | 約 4.5 K | — | — | — | — | 每個 MLAB 用掉一個 LAB（10 個 ALM） |
-| 外部記憶體控制器與橋接 | 2–6 K | 3–8 K | 10–20 | — | — | 經驗值：DDR3 UniPHY 的軟邏輯，或 SDRAM 控制器，加上 AXI/OBI → Avalon 橋接 |
-| **合計（目前配置）** | **110–140 K（97–124%）** | **129–134 K（約 29%）** | **460–470（38%）** | 449 | **約 50（15%）** | |
-| **合計（精簡 X-HEEP 後）** | **86–120 K（76–106%）** | 約 120 K | 365–375 | | 約 50 | 見下方精簡清單 |
-| 晶片容量 | 113,560 | 454,240 | 1,220 | 約 2,700 | 342 | |
+| NVDLA nv_small | 60–76 K | 93.1 K | 194 | 308 | About 45 | `make fpga-estimate-cv` |
+| X-HEEP (cv32e40p) + NVDLA glue logic | 44–54 K | 32.8 K | 0 | 141 | About 5 | `make fpga-estimate-xheep` |
+| X-HEEP SRAM, 256 KiB | — | — | 256 | — | — | 8 × 32 KiB, with each M10K used as 256×32 |
+| LABs occupied by MLABs | About 4.5 K | — | — | — | — | Each MLAB uses up one LAB (10 ALMs) |
+| External memory controller and bridge | 2–6 K | 3–8 K | 10–20 | — | — | Rule of thumb: the soft logic of DDR3 UniPHY or an SDRAM controller, plus an AXI/OBI → Avalon bridge |
+| **Total (present configuration)** | **110–140 K (97–124%)** | **129–134 K (about 29%)** | **460–470 (38%)** | 449 | **About 50 (15%)** | |
+| **Total (with a reduced X-HEEP)** | **86–120 K (76–106%)** | About 120 K | 365–375 | | About 50 | See the reductions below |
+| Capacity of the chip | 113,560 | 454,240 | 1,220 | About 2,700 | 342 | |
 
-**NVDLA 的 DSP 用量。** NVDLA 共用到 7 個 27×27、25 個 18×18、75 個 9×9 乘法器。依每個 block 的容量換算：
+**NVDLA's use of DSPs.** NVDLA uses 7 multipliers of 27×27, 25 of 18×18 and 75 of 9×9 in total. Converted by the capacity of a block:
 
-- 27×27 每個占 1 個 block：7 個；
-- 18×18 每 2 個一個 block：13 個；
-- 9×9 每 3 個一個 block：25 個；
+- Each 27×27 takes 1 block: 7 blocks.
+- Two 18×18 share a block: 13 blocks.
+- Three 9×9 share a block: 25 blocks.
 
-合計約 45 個 block。
+About 45 blocks in total.
 
-**X-HEEP 的組成。** 用 `--hier` 看各模組（cv32e40p 只占約 9%）：
+**What X-HEEP consists of.** `--hier` shows the individual modules (cv32e40p takes only about 9%):
 
-| 部分 | 占比 | 主要內容 |
+| Part | Share | Main contents |
 |---|---|---|
-| user 周邊 | 約 35% | 兩個 SPI host 的資料 FIFO 用 FF 實作，各約 7 K；I2C、I2S、GPIO 各 1–3 K |
-| always-on 周邊 | 約 32% | SPI flash 控制器、4 通道 DMA、W25Q 控制器 |
-| 匯流排 crossbar（NtoM） | 約 17% | |
+| User peripherals | About 35% | The data FIFOs of the two SPI hosts are built from FFs, about 7 K each; I2C, I2S and GPIO take 1–3 K each |
+| Always-on peripherals | About 32% | SPI flash controller, 4-channel DMA, W25Q controller |
+| Bus crossbar (NtoM) | About 17% | |
 
-**精簡清單。** 人臉偵測用不到的部分，合計約可省 20–24 K ALM：
+**Reductions.** Removing what face detection does not use saves about 20–24 K ALMs in total:
 
-| 項目 | 估計可省 |
+| Item | Estimated saving |
 |---|---|
-| 拿掉 user 周邊 SPI_host、SPI2、I2C、I2S、GPIO（保留 UART、PLIC、RV_timer） | 14–17 K |
-| DMA 從 4 通道降為 1 通道 | 約 3 K |
-| SRAM 從 8 bank 降為 5 bank：crossbar 變小，也少用 96 個 M10K | 2–3 K |
-| 關掉除錯模組的 SPI slave | 約 1 K |
+| Remove the user peripherals SPI_host, SPI2, I2C, I2S and GPIO (keep UART, PLIC and RV_timer) | 14–17 K |
+| Reduce the DMA from 4 channels to 1 | About 3 K |
+| Reduce the SRAM from 8 banks to 5: a smaller crossbar, and 96 fewer M10K | 2–3 K |
+| Turn off the SPI slave of the debug module | About 1 K |
 
-精簡清單須注意：
+Points to watch:
 
-- 精簡後要重新產生 X-HEEP，並重跑 `make sim-l3-app` 確認功能不變。
-- 若要從 SPI flash 開機，必須保留 SPI flash 控制器；用 JTAG 載入則不需要。
-- 不建議改用較小的 cve2 核心：只省 3–4 K ALM，但 CPU 本來就是效能瓶頸。
+- After the reductions, generate X-HEEP again and run `make sim-l3-app` to confirm that it still works the same.
+- Booting from SPI flash requires the SPI flash controller; loading over JTAG does not.
+- Switching to the smaller cve2 core is not recommended: it saves only 3–4 K ALMs, and the CPU is already the performance bottleneck.
 
-## 4. 記憶體：為什麼一定要外部 DRAM
+## 4. Memory: why external DRAM is unavoidable
 
-| 用途 | 大小 |
+| Purpose | Size |
 |---|---|
-| 張量記憶體映像（權重、各網路的輸入輸出、scratch、影像） | 1.94 MB：<br>• persist 1.26 MB<br>• frame 230 KB<br>• scratch 454 KB |
-| 晶片內扣掉 NVDLA（194）、X-HEEP SRAM（256）、記憶體控制器（約 20）後剩下的 M10K | 約 750 塊 ≈ 750 KB（SRAM 減為 5 bank 時約 850 KB） |
+| Tensor memory image (weights, inputs and outputs of each network, scratch, image) | 1.94 MB:<br>• persist 1.26 MB<br>• frame 230 KB<br>• scratch 454 KB |
+| M10K left on the chip after NVDLA (194), X-HEEP SRAM (256) and the memory controller (about 20) | About 750 ≈ 750 KB (about 850 KB with the SRAM reduced to 5 banks) |
 
-即使把影像縮小、共用輸入輸出緩衝區，光是 loadable（權重與描述子）就有約 0.7 MB。再加上 P-Net 最大一層的 scratch，仍然超過晶片內可用量。
-因此張量記憶體（位址 `0xC0000000` 不變）要改接外部 DRAM：
+Even with a smaller image and shared input and output buffers, the loadables alone (weights and descriptors) take about 0.7 MB. With the scratch space for P-Net's largest layer on top, this still exceeds what is available on the chip.
+The tensor memory (its address stays `0xC0000000`) therefore has to move to external DRAM:
 
-- **DDR3（建議）**
-  - 走 Quartus 的 UniPHY／硬體記憶體控制器；DDR3 必須接在支援硬體控制器的 bank 上。
-  - 頻寬遠高於 NVDLA 在 50 MHz 時需要的 400 MB/s。
-  - nv_small 原本就設計成可容忍 64 cycle 的記憶體延遲（`PRIMARY_MEMIF_LATENCY_64`）。
+- **DDR3 (recommended)**
+  - Uses Quartus's UniPHY with the hard memory controller; the DDR3 has to be connected to banks that support the hard controller.
+  - Its bandwidth is far above the 400 MB/s that NVDLA needs at 50 MHz.
+  - nv_small was designed to tolerate 64 cycles of memory latency (`PRIMARY_MEMIF_LATENCY_64`).
 - **SDR SDRAM**
-  - 控制器簡單、資源少。
-  - 16-bit 介面約 200 MB/s，NVDLA 部分的時間會變成 DDR3 的 2–4 倍。
-- **剩下的 M10K（約 750 KB）**：之後可以拿來放 scratch 緩衝區，減少 DRAM 流量。這屬於效能最佳化，第一版不需要。
+  - A simple controller that takes few resources.
+  - A 16-bit interface gives about 200 MB/s, so NVDLA's part would take 2–4 times as long as with DDR3.
+- **The remaining M10K (about 750 KB)** can later hold scratch buffers to reduce DRAM traffic. This is a performance optimization and is not needed in the first version.
 
-## 5. 時脈與效能預估
+## 5. Estimated clocks and performance
 
-| 項目 | ZCU104（模擬） | Cyclone V + DDR3（預估） | Cyclone V + SDRAM（預估） |
+| Item | ZCU104 (simulated) | Cyclone V + DDR3 (estimate) | Cyclone V + SDRAM (estimate) |
 |---|---|---|---|
-| CPU（clk_sys） | 15 MHz | 20 MHz | 20 MHz |
-| NVDLA（clk_dla） | 100 MHz | 50 MHz | 50 MHz |
-| CPU 部分 | 1.95 s | 1.6–1.9 s（時脈換算 ×0.75，存取外部記憶體 +10–30%） | 同左 |
-| NVDLA 部分 | 0.126 s | 0.30–0.38 s | 0.5–1.0 s |
-| **整幀** | **2.07 s** | **約 1.9–2.3 s** | **約 2.1–2.9 s** |
+| CPU (clk_sys) | 15 MHz | 20 MHz | 20 MHz |
+| NVDLA (clk_dla) | 100 MHz | 50 MHz | 50 MHz |
+| CPU part | 1.95 s | 1.6–1.9 s (×0.75 for the clock, +10–30% for external memory access) | Same |
+| NVDLA part | 0.126 s | 0.30–0.38 s | 0.5–1.0 s |
+| **Whole frame** | **2.07 s** | **About 1.9–2.3 s** | **About 2.1–2.9 s** |
 
-- 主要瓶頸仍是 CPU：前處理、裁切、韌體開銷。`docs/spec_evaluation.md` 第 6 節的軟體改善在 Cyclone V 上同樣適用。
-- 表中頻率是規劃值。-7 速度等級跑 NVDLA 100 MHz 不太可能，50 MHz 是保守起點，實際要依 Quartus 時序分析（Timing Analyzer）的結果調整。
-- 邏輯使用率愈高，可達頻率愈低。若最後落在 90% 以上，兩個時脈可能都要再往下調。
+- The CPU is still the main bottleneck: pre-processing, cropping and firmware overhead. The software improvements in section 6 of `docs/spec_evaluation.md` apply to the Cyclone V as well.
+- The frequencies in the table are planning values. NVDLA is unlikely to reach 100 MHz in speed grade -7; 50 MHz is a conservative starting point, to be adjusted to the results of Quartus's Timing Analyzer.
+- The higher the logic utilization, the lower the achievable frequency. If it ends up above 90%, both clocks may have to be lowered further.
 
-## 6. 工具鏈與 sv2v 驗證
+## 6. Toolchain and the sv2v check
 
-| 項目 | ZCU104 | Cyclone V |
+| Item | ZCU104 | Cyclone V |
 |---|---|---|
-| 合成／實作 | Vivado | Quartus Prime Lite（免費，支援 Cyclone V）。**A9 是否在你安裝的版本內，請以官方 Device Support List 確認** |
-| 執行平台 | Linux／Windows | Windows／Linux x86-64，**不能在這台 Mac 上跑** |
-| SystemVerilog | Vivado 直接讀 | Quartus Lite 不支援 `parameter type` 等語法，要先用 **sv2v** 轉成 Verilog |
-| PLL | MMCME4 | Cyclone V PLL（`altera_pll` IP） |
-| X-HEEP SRAM | `xilinx_mem_gen_8192` | 推論成 M10K（或用 `altsyncram`） |
-| 時脈閘控 | BUFGCE | 改成直通或 clock enable（全域時脈數有限） |
-| 約束 | XDC | SDC（時脈、CDC）＋ QSF（腳位） |
-| 燒錄 | `.bit`（hw_server） | `.sof` 經 USB-Blaster；要開機自動載入，須轉成 `.jic` 寫進設定 flash |
-| RISC-V 除錯 | FT4232H 接 PMOD | 同一套 OpenOCD；FTDI 轉接器改接板上的 GPIO 排針 |
+| Synthesis/implementation | Vivado | Quartus Prime Lite (free, supports Cyclone V). **Check the official Device Support List to confirm that the version you install includes the A9** |
+| Platform | Linux/Windows | Windows/Linux x86-64, **does not run on this Mac** |
+| SystemVerilog | Vivado reads it directly | Quartus Lite does not support constructs such as `parameter type`, so it first has to be converted to Verilog with **sv2v** |
+| PLL | MMCME4 | Cyclone V PLL (`altera_pll` IP) |
+| X-HEEP SRAM | `xilinx_mem_gen_8192` | Inferred as M10K (or `altsyncram`) |
+| Clock gating | BUFGCE | Replaced by a pass-through or a clock enable (global clocks are limited) |
+| Constraints | XDC | SDC (clocks, CDC) + QSF (pins) |
+| Programming | `.bit` (hw_server) | `.sof` over USB-Blaster; to load automatically at power-up, convert it to `.jic` and write it to the configuration flash |
+| RISC-V debugging | FT4232H on the PMOD | The same OpenOCD setup, with the FTDI adapter connected to the board's GPIO header |
 
-**本次已驗證：** `tools/fpga/estimate_xheep_yosys.py` 用 sv2v 0.0.13 把完整的 SoC 頂層轉成單一 Verilog 檔：
+**Verified here:** `tools/fpga/estimate_xheep_yosys.py` uses sv2v 0.0.13 to convert the complete SoC top level into a single Verilog file:
 
-- 輸入：X-HEEP 加上我們的 RTL，共 585 個檔案。
-- 輸出：232 個模組。
-- 這份檔案接著用 Yosys 合成到 Cyclone V 與 UltraScale+，兩者都成功。
+- Input: X-HEEP plus our own RTL, 585 files in total.
+- Output: 232 modules.
+- Yosys then synthesized this file for both Cyclone V and UltraScale+, and both succeeded.
 
-轉換時需要的修正都已寫進腳本：
+All the fixes needed for the conversion are in the script:
 
-1. `axi_pkg.sv` 的 function 裡有區域 `typedef`，sv2v 無法解析；改成直接 cast，只改一行。
-2. 定義 `XSIM`，跳過 AXI 函式庫中的 SVA 斷言。這只影響模擬檢查，不影響電路。
-3. sv2v 在 DMA crossbar 產生了 24 處「對常數取 part-select」，這不是合法的 Verilog-2005；改用對應的 localparam 名稱。
-4. 移除 FPU 函式裡的 `$display`／`$finish`。本設計不含 FPU，Yosys 要拿掉這些才能讀入。
-5. Yosys 要用 `read_verilog -defer` 讀檔。否則它會把沒用到的模組照預設參數展開，其中一個 arbiter 的輸入數會變成 −1，導致 Yosys 卡住。
+1. A function in `axi_pkg.sv` contains a local `typedef` that sv2v cannot parse. It is replaced by a direct cast, a change of a single line.
+2. `XSIM` is defined to skip the SVA assertions in the AXI library. This affects only simulation checks, not the circuit.
+3. In the DMA crossbar, sv2v produced 24 part-selects of a constant, which is not legal Verilog-2005. The name of the corresponding localparam is used instead.
+4. `$display`/`$finish` are removed from the FPU functions. This design has no FPU, but Yosys cannot read the file with them.
+5. Yosys has to read the file with `read_verilog -defer`. Otherwise it expands unused modules with their default parameters; one arbiter then gets −1 inputs, and Yosys hangs.
 
-Quartus 對 sv2v 輸出的接受度還沒驗證，可能還需要零星修正。
+Whether Quartus accepts the sv2v output has not been verified. A few more fixes may be needed.
 
-## 7. 需要的板子資訊
+## 7. Information needed about the board
 
-市面上叫「Cyclone V mini board」的板子有很多家。以下資訊決定第 4、8 節的做法，請提供電路圖或使用手冊：
+Many vendors sell a "Cyclone V mini board". The following details determine how sections 4 and 8 are done, so please provide the schematic or the user manual:
 
-1. **外部記憶體**：型號、容量、DDR3 或 SDRAM、資料寬度，以及接在哪一個 I/O bank。
-2. **時脈來源**：振盪器的頻率與接腳。
-3. **設定方式**：板上是否內建 USB-Blaster，還是只有 JTAG 排針；設定 flash 的型號（EPCQ／EPCS）。
-4. **可用的 GPIO 排針**：
-   - RISC-V JTAG 至少 5 支（TCK/TMS/TDI/TDO/TRST）；
-   - UART 2 支；
-   - 另外需要 LED，以及 reset、boot select 用的按鍵。
-5. 你手上的 USB-JTAG／FTDI 轉接器型號（給 OpenOCD 用）。
+1. **External memory**: part number, capacity, DDR3 or SDRAM, data width, and the I/O bank it is connected to.
+2. **Clock source**: the oscillator's frequency and pin.
+3. **Configuration**: whether the board has a built-in USB-Blaster or only a JTAG header, and the part number of the configuration flash (EPCQ/EPCS).
+4. **Available GPIO header pins**:
+   - at least 5 for RISC-V JTAG (TCK/TMS/TDI/TDO/TRST);
+   - 2 for the UART;
+   - also LEDs, and buttons for reset and boot select.
+5. The model of the USB-JTAG/FTDI adapter you have (for OpenOCD).
 
-## 8. 移植工作項目
+## 8. Porting tasks
 
-| # | 項目 | 內容 | 規模 |
+| # | Task | Contents | Size |
 |---|---|---|---|
-| 0 | **精簡 X-HEEP 並先跑 Quartus** | 依第 3 節修改 `configs/xheep_nvdla.py`，重跑 L3；在 Quartus 跑合成與 Fitter，確認 ALM 使用率（決策關卡） | 小～中 |
-| 1 | sv2v 流程 | 把 `estimate_xheep_yosys.py` 的轉換步驟獨立出來，產生 Quartus 用的檔案清單 | 小 |
-| 2 | **外部記憶體路徑** | NVDLA DBB（AXI）與 CPU（OBI）經 Avalon-MM 接到 DDR3／SDRAM 控制器。現有 `nvdla_dbb_slave` 假設讀延遲固定，要改成可變延遲，並支援多筆未完成的讀取 | **大** |
-| 3 | 模擬驗證 | 在 L2/L3 testbench 加入 DRAM 延遲模型（隨機延遲、背壓），確認輸出與現在逐位元相同後才上板 | 中 |
-| 4 | Cyclone V 頂層 | PLL、重置同步，以及 X-HEEP SRAM、時脈閘控、pad 的 Altera 版本 | 中 |
-| 5 | Quartus 專案腳本 | QSF（腳位，需要電路圖）、SDC，以及 `make` 目標：產生專案、編譯、燒錄 | 中 |
-| 6 | 軟體 | 修改 X-HEEP 系統時脈常數（影響 UART 鮑率）；張量記憶體位址不變 | 小 |
+| 0 | **Reduce X-HEEP and run Quartus first** | Change `configs/xheep_nvdla.py` as described in section 3 and run L3 again; run synthesis and the Fitter in Quartus and confirm the ALM utilization (decision point) | Small to medium |
+| 1 | sv2v flow | Separate the conversion steps of `estimate_xheep_yosys.py` and produce the file list for Quartus | Small |
+| 2 | **External memory path** | Connect NVDLA's DBB (AXI) and the CPU (OBI) to a DDR3/SDRAM controller over Avalon-MM. The present `nvdla_dbb_slave` assumes a fixed read latency; it has to support a variable latency and several outstanding reads | **Large** |
+| 3 | Verification in simulation | Add a DRAM latency model (random latency, back-pressure) to the L2/L3 test benches, and go to the board only after the output is confirmed to be bit-exact with the present one | Medium |
+| 4 | Cyclone V top level | PLL, reset synchronization, and Altera versions of the X-HEEP SRAM, clock gating and pads | Medium |
+| 5 | Quartus project scripts | QSF (pins, needs the schematic), SDC, and `make` targets to create the project, build and program | Medium |
+| 6 | Software | Change X-HEEP's system clock constant (it affects the UART baud rate); the tensor memory address stays the same | Small |
 
-建議順序：0 → 1 → 2 → 3 → 4、5 → 上板。
+Suggested order: 0 → 1 → 2 → 3 → 4, 5 → board.
 
-- 項目 0 需要一台裝了 Quartus 的電腦。
-- 項目 1–3 不需要板子，在這台 Mac 上就能完成並驗證。
-- 項目 4、5 需要電路圖。
+- Task 0 needs a computer with Quartus installed.
+- Tasks 1–3 need no board and can be completed and verified on this Mac.
+- Tasks 4 and 5 need the schematic.

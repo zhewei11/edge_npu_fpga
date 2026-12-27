@@ -1,22 +1,22 @@
-# MAC 陣列使用率，以及要不要改成 Eyeriss v2
+# MAC array utilization, and whether to move to Eyeriss v2
 
-**結論（2026-12-24，已實作）：**
+**Conclusions (2026-12-24, implemented):**
 
-1. 四項改良已做進獨立版 NPU，8×8 的 MAC 使用率明顯提高：MobileNetV2 49% → 76%，EfficientNet-B0 29% → 53%，ViT-Tiny 56% → 74%，ResNet-50 81% → 91%（第 2 版的數字，第 3 版見第 5 節）。
-2. 採用 Eyeriss v2 的「分群」概念：可放 1–8 個獨立陣列。**沒有採用稀疏 PE**，因為我們的模型權重幾乎沒有零。
-3. 同樣 1,024 個 MAC，4 個 16×16 比 1 個 32×32 好：YOLOv8n 64% 對 46%，MobileNetV2 49% 對 35%。
-4. 4 個 16×16 的使用率低於原先推估（ResNet-50 第 2 版 65%、第 3 版 80%，推估 84%），而且 DRAM 頻寬已成為整體速度的主要限制。
+1. The four improvements are now in the standalone NPU, and MAC utilization at 8×8 is clearly higher: MobileNetV2 49% → 76%, EfficientNet-B0 29% → 53%, ViT-Tiny 56% → 74%, ResNet-50 81% → 91% (figures for version 2; for version 3 see section 5).
+2. We adopted the clustering idea of Eyeriss v2: there can be 1–8 independent arrays. **We did not adopt its sparse PEs**, because the weights of our models contain almost no zeros.
+3. With the same 1,024 MACs, four 16×16 are better than one 32×32: 64% against 46% for YOLOv8n, 49% against 35% for MobileNetV2.
+4. The utilization of four 16×16 is lower than first estimated (ResNet-50: 65% in version 2 and 80% in version 3, against an estimate of 84%), and DRAM bandwidth has become the main limit on overall speed.
 
-第 1–4 節是**改良前**的分析和推估，實測在第 5 節。重算：`make npu-utilization`（需先跑過 `npu-zoo`、`npu-arch`、`npu-public`、`npu-cop-models`）。
+Sections 1–4 are the analysis and estimates from **before the improvements**; the measurements are in section 5. To recalculate: `make npu-utilization` (run `npu-zoo`, `npu-arch`, `npu-public` and `npu-cop-models` first).
 
-## 1. 改良前用了多少
+## 1. Utilization before the improvements
 
-使用率 = 模型的 MAC 數 ÷（64 × 模擬的核心 cycle）。只看 NPU 核心，不含 DRAM 等待和 CPU。
+Utilization = MACs of the model ÷ (64 × core cycles in simulation). This looks only at the NPU core, without waiting for DRAM and without the CPU.
 
-| 模型 | 整體 | 一般卷積 | 深度卷積 | 全連接／矩陣相乘 |
+| Model | Overall | Ordinary convolution | Depthwise convolution | Fully connected / matrix multiplication |
 |---|---|---|---|---|
 | Inception-v3 | 89% | 94% | – | 11% |
-| U-Net（最近鄰放大） | 89% | 93% | – | – |
+| U-Net (nearest-neighbor upsampling) | 89% | 93% | – | – |
 | ResNet-50 | 81% | 85% | – | 11% |
 | ResNet-18 128×128 | 74% | 76% | – | 11% |
 | YOLOv8n 320 | 72% | 91% | – | – |
@@ -25,9 +25,9 @@
 | EfficientNet-B0 | 29% | 74% | **11%** | 11% |
 | MobileNetV3-Small | 26% | 51% | **11%** | – |
 
-### 浪費在哪裡（cycle 模型，占全部 cycle）
+### Where the cycles are lost (cycle model, share of all cycles)
 
-| 模型 | 深度卷積 | 輸出太慢 | 載入權重 | 通道數湊不滿 | 沒有 MAC 的運算 |
+| Model | Depthwise convolution | Output too slow | Loading weights | Channels do not fill the array | Operations without MACs |
 |---|---|---|---|---|---|
 | ResNet-50 | 0% | 4% | 4% | 4% | 5% |
 | ResNet-18 128×128 | 0% | 2% | 12% | 8% | 2% |
@@ -36,11 +36,11 @@
 | MobileNetV2 | 30% | 11% | 5% | 3% | 2% |
 | MobileNetV3-Small | 27% | 7% | 10% | 4% | 26% |
 
-共同的根源是**資料送不進去，而不是 PE 太少**：核心只有一個 64-bit 記憶體埠，讀輸入、寫結果、載入權重都要輪流用；深度卷積每個輸入像素讀進來只用一次就丟掉，沒有重複利用。
+The common cause is that **data cannot get in fast enough, not that there are too few PEs**. The core has a single 64-bit memory port, which reading inputs, writing results and loading weights have to share. In depthwise convolution, each input pixel is read, used once and thrown away instead of being reused.
 
-## 2. 直接放大會怎樣（cycle 模型推估）
+## 2. What happens if the array is simply enlarged (estimated with the cycle model)
 
-| 模型 | 現在 8×8（模擬） | 1 個 32×32，照現在的做法 | 1 個 32×32，加上改良 | **4 個 16×16，加上改良** |
+| Model | Today's 8×8 (simulated) | One 32×32, same design as today | One 32×32 with the improvements | **Four 16×16 with the improvements** |
 |---|---|---|---|---|
 | Inception-v3 | 89% | 66% | 86% | **95%** |
 | ResNet-50 | 81% | 52% | 72% | **84%** |
@@ -49,31 +49,31 @@
 | MobileNetV2 | 49% | 16% | 39% | **60%** |
 | MobileNetV3-Small | 26% | 6% | 14% | **31%** |
 
-後三欄同樣是 1,024 個 MAC。4 個小陣列分頭算同一層的不同列，較不受通道數影響。
+The last three columns all have 1,024 MACs. Four small arrays that compute different rows of the same layer depend less on the number of channels.
 
-「改良」指第 4 節的四項。前提：記憶體埠跟著加寬（每個 16×16 陣列 128-bit 讀、128-bit 寫），4 個陣列能平均分工。只有一個像素的全連接層做不到平均分工，所以小型全連接模型不適用這張表。
+"The improvements" are the four in section 4. The estimate assumes that the memory ports become wider too (128-bit read and 128-bit write for each 16×16 array) and that the work can be divided evenly among the 4 arrays. A fully connected layer with only one pixel cannot be divided evenly, so this table does not apply to small fully connected models.
 
-## 3. Eyeriss v2 適合嗎
+## 3. Is Eyeriss v2 a good fit?
 
-### 論文的數字
+### Figures from the paper
 
-[Eyeriss v2（Chen 等，2019）](https://arxiv.org/abs/1807.07928)：65 nm ASIC，200 MHz，192 個 PE、384 個 MAC。
+[Eyeriss v2 (Chen et al., 2019)](https://arxiv.org/abs/1807.07928): 65 nm ASIC, 200 MHz, 192 PEs, 384 MACs.
 
-| 項目 | 數字 | 對我們的意義 |
+| Item | Figure | What it means for us |
 |---|---|---|
-| 密集 MobileNet | 每秒 1,282 張，換算約為峰值的 82% | **比我們好很多**，分群網路對小模型確實有效 |
-| 分群網路（HM-NoC）的面積 | 整體的 2.6% | 便宜，值得採用這個想法 |
-| 稀疏 PE + 雙 MAC（v1.5 → v2） | 邏輯面積 1,354k → 2,695k 閘，約 2 倍；MobileNet 快約 1.9 倍 | MAC 也加倍，對沒剪枝的模型來說沒有賺到 |
-| 深度卷積 | 稀疏 PE 沒有幫助，還略慢 | 我們最弱的正是深度卷積 |
-| 外部頻寬限制在 25.6 GB/s | 稀疏 MobileNet 慢 24% | ZCU102 的 PL 端 DDR4 峰值只有 4.8 GB/s |
+| Dense MobileNet | 1,282 images per second, about 82% of the peak | **Much better than ours**; the clustered network really does help small models |
+| Area of the clustered network (HM-NoC) | 2.6% of the total | Cheap, and an idea worth adopting |
+| Sparse PEs + dual MACs (v1.5 → v2) | Logic area 1,354k → 2,695k gates, about 2 times; MobileNet about 1.9 times faster | The MACs double as well, so there is no gain for models that have not been pruned |
+| Depthwise convolution | Sparse PEs do not help and are even slightly slower | Depthwise convolution is exactly our weakest point |
+| External bandwidth limited to 25.6 GB/s | Sparse MobileNet 24% slower | The DDR4 on the PL side of a ZCU102 peaks at only 4.8 GB/s |
 
-作者自己也寫明，分群網路和稀疏處理可以分開採用；如果目標不是稀疏模型，可以只用前者。
+The authors themselves note that the clustered network and sparse processing can be adopted separately, and that the first one alone is an option if sparse models are not the goal.
 
-### 我們的模型有多少零
+### How many zeros do our models have?
 
-稀疏 PE 靠跳過零來加速。用一張測試影像量 16 個預訓練模型（以 MAC 數加權）：
+Sparse PEs gain speed by skipping zeros. We measured 16 pretrained models with one test image (weighted by MACs):
 
-| 模型 | 權重為零 | 輸入為零 | 完美跳過時最多快 |
+| Model | Weights that are zero | Inputs that are zero | Maximum speedup with perfect skipping |
 |---|---|---|---|
 | ResNet-50 | 2% | 61% | 2.6× |
 | Inception-v3 | 3% | 61% | 2.6× |
@@ -83,58 +83,58 @@
 | MobileNetV3-Small | 2% | 12% | 1.2× |
 | EfficientNet-B0 | 2% | 10% | 1.1× |
 
-16 個裡有 15 個的權重零值低於 10%，例外是 vww_mobilenet（49%）。使用 ReLU 的舊架構輸入零值多，新架構（hard-swish、GELU）很少。這是理論上限，實際會被工作量不均吃掉一部分。
+In 15 of the 16, fewer than 10% of the weights are zero; the exception is vww_mobilenet (49%). Older architectures with ReLU have many zero inputs, newer ones (hard-swish, GELU) have few. This is the theoretical maximum, and uneven work distribution would take part of it away in practice.
 
-### 其他代價
+### Other costs
 
-- **沒有可以直接用的開源版。** 沒找到 MIT 官方釋出的 RTL。查到的三個社群版本都不完整：[BoooC](https://github.com/BoooC/CNN-Accelerator-Based-on-Eyeriss-v2)（MIT 授權）只有 LeNet-5 的控制器，列出稀疏格式的已知錯誤；[SingularityKChen](https://github.com/SingularityKChen/dl_accelerator)（2020 年後沒更新）也列出已知錯誤；[arasi15](https://github.com/arasi15/CNN-Accelerator-Implementation-based-on-Eyerissv2) 是課程專案。後兩者 GitHub 上沒有標示授權。
-- **等於重新設計和驗證整顆 NPU**，還要自己寫把每一層對應到 PE 的排程軟體。
-- **累加器只有 20 bit。** TFLite 的 INT8 卷積用 32 bit，照抄就不能保證和 TFLite 逐位元相同。
-- **論文只評估 CONV、深度卷積和全連接**（AlexNet、MobileNet），沒有 transformer。
+- **There is no open-source version that can be used directly.** We found no RTL officially released by MIT. The three community versions we found are all incomplete: [BoooC](https://github.com/BoooC/CNN-Accelerator-Based-on-Eyeriss-v2) (MIT license) only has a controller for LeNet-5 and lists known errors in its sparse format; [SingularityKChen](https://github.com/SingularityKChen/dl_accelerator) (not updated since 2020) also lists known errors; [arasi15](https://github.com/arasi15/CNN-Accelerator-Implementation-based-on-Eyerissv2) is a course project. The last two show no license on GitHub.
+- **It would amount to designing and verifying the whole NPU again**, and writing the scheduling software that maps each layer onto the PEs.
+- **The accumulators have only 20 bits.** TFLite's INT8 convolution uses 32 bits, so a direct copy could not guarantee results that are bit-exact with TFLite.
+- **The paper evaluates only CONV, depthwise and fully connected layers** (AlexNet, MobileNet), and no transformers.
 
-### 什麼時候該重新考慮稀疏
+### When sparsity is worth another look
 
-願意對模型做剪枝重新訓練時。論文中剪枝後的 AlexNet 比 v1.5 快約 6 倍，但剪枝後的 MobileNet 只快約 2.3 倍（MAC 數已加倍）。
+When you are willing to prune the models and train them again. In the paper, a pruned AlexNet is about 6 times faster than on v1.5, but a pruned MobileNet is only about 2.3 times faster (with twice as many MACs).
 
-## 4. 改良前的推估
+## 4. Estimates before the improvements
 
-先在 8×8 上完成並驗證四項改良，再複製成多個陣列：
+The plan was to complete and verify the four improvements at 8×8 first, and then replicate the result into several arrays:
 
-| 改良 | 解決 | 只做到這裡為止，核心快多少（64 MAC，累計） |
+| Improvement | What it solves | Core speedup up to this step (64 MACs, cumulative) |
 |---|---|---|
-| 1. 深度卷積加視窗暫存器，重複利用讀過的像素 | 深度卷積 | MobileNetV2 1.2×，MobileNetV3 1.2× |
-| 2. 每 cycle 輸出 8 個結果，讀寫各有自己的埠 | 輸出太慢 | 1.5×，1.4× |
-| 3. 算這一層時先載入下一批權重 | 載入權重 | 1.6×，1.5× |
-| 4. 逐元素運算和複製加寬到 8 個 | 沒有 MAC 的運算 | 1.6×，**2.1×** |
-| 5. 換成 4 個 16×16 | 規模 | 和現在的 8×8 比：約 20×，約 20× |
+| 1. Window registers for depthwise convolution, reusing pixels already read | Depthwise convolution | MobileNetV2 1.2×, MobileNetV3 1.2× |
+| 2. 8 results per cycle, with separate ports for reads and writes | Output too slow | 1.5×, 1.4× |
+| 3. Load the next weights while this layer is computing | Loading weights | 1.6×, 1.5× |
+| 4. Widen element-wise operations and copies to 8 | Operations without MACs | 1.6×, **2.1×** |
+| 5. Move to four 16×16 | Scale | Compared with today's 8×8: about 20×, about 20× |
 
-- 同樣做完 1–4，其他模型的核心速度：EfficientNet-B0 2.1×、ViT-Tiny 1.4×、YOLOv8n 1.3×、ResNet-50 1.1×。
-- 第 5 項的 MAC 是 16 倍，ResNet-50 推估約 16×。
-- DSP 粗估：1,024 個給 MAC，重新量化最多約 320 個（現在每個通道約 5 個），合計約占 ZCU102 的 53%。
+- Core speed of other models, also after steps 1–4: EfficientNet-B0 2.1×, ViT-Tiny 1.4×, YOLOv8n 1.3×, ResNet-50 1.1×.
+- Step 5 has 16 times as many MACs; the estimate for ResNet-50 is about 16×.
+- Rough DSP estimate: 1,024 for the MACs and up to about 320 for requantization (about 5 per channel today), about 53% of a ZCU102 in total.
 
-## 5. 實作後的實測（RTL 模擬）
+## 5. Measurements after implementation (RTL simulation)
 
-MAC 使用率 = 模型的 MAC 數 ÷（MAC 總數 × 陣列忙碌的 cycle），不含等 DRAM 的時間。
+MAC utilization = MACs of the model ÷ (total number of MACs × cycles in which the arrays are busy), without the time spent waiting for DRAM.
 
-| 模型 | 改良前 8×8 | **改良後 8×8** | 核心快多少（推估） | **4 個 16×16** | 原先推估 |
+| Model | 8×8 before | **8×8 after** | Core speedup (estimate) | **Four 16×16** | Original estimate |
 |---|---|---|---|---|---|
 | Inception-v3 | 89% | 96% | 1.07× | 85% | 95% |
-| ResNet-50 | 81% | 91% | 1.12×（1.1×） | 65% | 84% |
-| YOLOv8n 320 | 72% | 87% | 1.21×（1.3×） | 64% | 75% |
-| ViT-Tiny | 56% | 74% | 1.32×（1.4×） | 41% | 76% |
-| MobileNetV2 | 49% | 76% | 1.55×（1.6×） | 49% | 60% |
-| EfficientNet-B0 | 29% | 53% | 1.85×（2.1×） | 28% | – |
-| MobileNetV3-Small | 26% | 47% | 1.79×（2.1×） | 20% | 31% |
+| ResNet-50 | 81% | 91% | 1.12× (1.1×) | 65% | 84% |
+| YOLOv8n 320 | 72% | 87% | 1.21× (1.3×) | 64% | 75% |
+| ViT-Tiny | 56% | 74% | 1.32× (1.4×) | 41% | 76% |
+| MobileNetV2 | 49% | 76% | 1.55× (1.6×) | 49% | 60% |
+| EfficientNet-B0 | 29% | 53% | 1.85× (2.1×) | 28% | – |
+| MobileNetV3-Small | 26% | 47% | 1.79× (2.1×) | 20% | 31% |
 
-- **8×8：** 接近推估，略低一些。
-- **4 個 16×16：** 低於推估，尤其是 ViT 和小圖的模型。原因是工作切小之後，不容易平均分給 4 個陣列，每個工作的固定開銷占比也變高。
-- **整體速度還要再扣掉 DRAM：** 4 個 16×16 時 ResNet-50 的陣列快 12.7×，整體快 7.6×。各模型的總 cycle 見 [npu_coprocessor.md](npu_coprocessor.md) 第 7 節。
+- **8×8:** close to the estimate, slightly below it.
+- **Four 16×16:** below the estimate, especially for ViT and for models with small feature maps. Once the work is cut into small pieces, it is harder to divide evenly among 4 arrays, and the fixed cost of each job takes a larger share.
+- **DRAM reduces the overall speed further:** with four 16×16, the arrays are 12.7× faster for ResNet-50, but the overall speed is only 7.6× higher. For the total cycles of each model, see [npu_coprocessor.md](npu_coprocessor.md) section 7.
 
-### 第 3 版：膨脹、轉置卷積和 DMA 重疊之後
+### Version 3: after dilated and transposed convolution and overlapping DMA
 
-上表是第 2 版。同一天的第 3 版（[npu_coprocessor.md](npu_coprocessor.md)）只改了膨脹卷積、轉置卷積、切塊方式和 DMA，使用率變成：
+The table above is version 2. Version 3 ([npu_coprocessor.md](npu_coprocessor.md)), from the same day, changed only dilated convolution, transposed convolution, tiling and the DMA. Utilization became:
 
-| 模型 | 8×8，第 2 版 → 第 3 版 | 4 個 16×16，第 2 版 → 第 3 版 |
+| Model | 8×8, version 2 → version 3 | Four 16×16, version 2 → version 3 |
 |---|---|---|
 | Inception-v3 | 96% → 95% | 85% → 86% |
 | ResNet-50 | 91% → 95% | 65% → 80% |
@@ -143,29 +143,29 @@ MAC 使用率 = 模型的 MAC 數 ÷（MAC 總數 × 陣列忙碌的 cycle），
 | MobileNetV2 | 76% → 74% | 49% → 49% |
 | EfficientNet-B0 | 53% → 51% | 28% → 28% |
 | MobileNetV3-Small | 46% → 46% | 20% → 20% |
-| U-Net 128（轉置卷積 3×3） | 59% → 85% | 12% → 59% |
-| DeepLab 192（膨脹卷積） | 73% → 88% | 32% → 51% |
+| U-Net 128 (transposed convolution 3×3) | 59% → 85% | 12% → 59% |
+| DeepLab 192 (dilated convolution) | 73% → 88% | 32% → 51% |
 | TCN 256 | 69% → 92% | 42% → 67% |
-| 語音分離 `convtasnet_causal` | 71% → 78% | 35% → 51% |
-| 關鍵字 `matchboxnet_3x2x64` | 51% → 75% | 11% → 32% |
+| Speech separation `convtasnet_causal` | 71% → 78% | 35% → 51% |
+| Keyword spotting `matchboxnet_3x2x64` | 51% → 75% | 11% → 32% |
 
-時間序列模型逐段即時推論時，使用率會低很多，因為每次只算幾列，每層的固定開銷占比變高。這時該看的是每個 hop 的時間，見 [npu_realtime.md](npu_realtime.md)。
+Utilization is much lower when time-series models run as streaming inference, because each hop computes only a few rows and the fixed cost of each layer takes a larger share. In that case the time per hop is what matters; see [npu_realtime.md](npu_realtime.md).
 
-### 1,024 個 MAC 怎麼排比較好
+### The best way to arrange 1,024 MACs
 
-| 模型 | 1 個 32×32 | 4 個 16×16 |
+| Model | One 32×32 | Four 16×16 |
 |---|---|---|
 | ResNet-50 96×96 | 45% | 52% |
 | YOLOv8n 320 | 46% | 64% |
 | MobileNetV2 | 35% | 49% |
-| U-Net 96（轉置卷積） | 46% | 70% |
+| U-Net 96 (transposed convolution) | 46% | 70% |
 | ViT-Tiny | 27% | 41% |
 
-32×32 的模擬用了兩倍寬的 AXI（256-bit），所以總時間不能直接比較，這裡只比使用率。
+The 32×32 simulation used an AXI port twice as wide (256-bit), so the total times cannot be compared directly. Only utilization is compared here.
 
-## 6. 限制
+## 6. Limits
 
-- 第 2 和第 4 節的「改良後」是 cycle 模型的推估；第 5 節才是 RTL 模擬。模型和模擬的核心總 cycle 相差 −10% 到 +6%；差更多的 10 個模型（LSTM、PRELU、膨脹卷積、部分 transformer 等）沒有列入。
-- 倍數只算 **NPU 核心**，不含 DRAM 和 CPU。Transformer 有六到八成時間在 CPU（softmax、layer normalization），只改陣列幫助有限。
-- 1,024 個 MAC 時，外部記憶體頻寬是主要限制，要一起加寬。
-- 零值比例每個模型只用一張影像量測。
+- "With the improvements" in sections 2 and 4 is an estimate from the cycle model; only section 5 is RTL simulation. The total core cycles of the model and of the simulation differ by −10% to +6%. The 10 models with a larger difference (LSTM, PRELU, dilated convolution, some transformers and others) are not listed.
+- The speedups cover only the **NPU core**, not DRAM or the CPU. Transformers spend 60–80% of their time on the CPU (softmax, layer normalization), so changing only the array helps little.
+- With 1,024 MACs, external memory bandwidth is the main limit and has to be widened as well.
+- The share of zeros was measured with only one image per model.

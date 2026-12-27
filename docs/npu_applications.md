@@ -1,221 +1,221 @@
-# 實際應用評估：手部追蹤、關節映射、1 kHz 時序網路、ECG
+# Real applications: hand tracking, joint mapping, a 1 kHz time-series network, ECG
 
-對象：要把 `npu_cop` 用在即時應用的硬體／軟體工程師。日期：2026-12-25。
+Audience: hardware and software engineers who want to use `npu_cop` in real-time applications. Date: 2026-12-25.
 
-**要求：** 不能掉幀（掉一幀的誤差見第 2 節）；板子還沒決定，規格最低是 ZCU102。
+**Requirements:** no frame may be dropped (section 2 shows the error caused by a single dropped frame). The board has not been chosen yet; the ZCU102 is the minimum.
 
-把實際應用放到 `npu_cop` 的 RTL 模擬上，回答一個問題：**視覺 60 FPS（慢思考）和 1 kHz 控制（快動作）能不能同時做到？**
+Real applications were run on the RTL simulation of `npu_cop` to answer one question: **can vision at 60 FPS ("slow thinking") and 1 kHz control ("fast action") run at the same time?**
 
-**結論**
+**Conclusions**
 
-1. **以 NPU 的計算時間來說可以，但要兩顆大小不同的 NPU。** 視覺用 4 個 16×16，控制用 1 個 8×8。共用一顆時，視覺的一份命令會佔住好幾 ms，遠超過 1 ms 的控制週期。兩顆同時搶一個 DRAM 時，控制最慢 0.20 ms，最壞情況 0.36 ms（第 5 節）。
-2. **NPU 這一段不再掉幀。** 重新找手的那一幀要跑 palm + landmark，現在共 12.1 ms（原本 25.4 ms），一幀是 16.7 ms。做法是讓層與層之間的資料留在晶片內。一般追蹤幀是 4.3 ms。加上 Linux 和 CPU 上的運算（模擬的 Cortex-A53，[npu_firmware.md](npu_firmware.md) 第 2 節）是 13.6 ms 和 4.6 ms。ARM 上的裁切、INT16 尾段和 QP 還沒量，整條流程能不能到 60 FPS 仍未確定。
-3. **關節映射先不要用 MLP。** 雛型在 NPU 上只要 0.08 ms，但捏合成功率從 93% 掉到約 50%。離線重播顯示，60 FPS 時把現有 QP 改成每幀 1 步就夠快，捏合率 90.8%。
-4. **1 kHz 的時序網路在 8×8 上每 1 ms 只要 0.14 ms。** DRAM 時序最差時是 0.31 ms，仍然來得及（第 4 節）。這裡只評估速度。
-5. **ECG 的 5 個 ybc 模型都能在 NPU 上跑。** R 波偵測建議用 U-Net，不要用 LSTM：準確度相近，NPU 時間差 400 倍以上。漏掉的心拍幾乎都來自 3 mV 的振幅門檻，不是模型（第 6 節）。
-6. **ECG 對 NPU 很輕**（用 U-Net 時占不到 1%），但現在的分類特徵用到未來 30 拍，真正即時時要重新訓練。
+1. **As far as NPU time is concerned, yes, but it takes two NPUs of different sizes.** Vision uses four 16×16 and control uses one 8×8. On a shared NPU, a single vision command list would occupy it for several ms, far longer than the 1 ms control period. When both NPUs compete for one DRAM, the slowest control step takes 0.20 ms, and 0.36 ms in the worst case (section 5).
+2. **The NPU part no longer drops frames.** A frame that has to find the hand again runs palm + landmark, which now takes 12.1 ms in total (25.4 ms before); a frame is 16.7 ms. This was achieved by keeping data on the chip between layers. An ordinary tracking frame takes 4.3 ms. With Linux and the operations on the CPU included (simulated Cortex-A53, [npu_firmware.md](npu_firmware.md) section 2), the figures are 13.6 ms and 4.6 ms. Cropping, the INT16 tail and the QP on the ARM have not been measured, so it is still uncertain whether the whole pipeline reaches 60 FPS.
+3. **Do not use an MLP for joint mapping yet.** The prototype takes only 0.08 ms on the NPU, but the pinch success rate falls from 93% to about 50%. Offline replays show that at 60 FPS it is fast enough to run the existing QP with 1 step per frame, with a pinch rate of 90.8%.
+4. **A 1 kHz time-series network needs only 0.14 ms of every 1 ms on 8×8.** With the worst DRAM timing it takes 0.31 ms, which still meets the deadline (section 4). Only speed was evaluated here.
+5. **All 5 ybc models for ECG run on the NPU.** For R-peak detection we recommend the U-Net over the LSTM: the accuracy is similar, and the NPU time differs by a factor of more than 400. Almost all missed heartbeats come from the 3 mV amplitude threshold, not from the model (section 6).
+6. **ECG is a light load for the NPU** (less than 1% with the U-Net), but the present classification features use the next 30 beats, so real-time use needs retraining.
 
-所有 NPU 時間都是 RTL 模擬的 cycle 數，以 **100 MHz（假設值）** 換算，含 DRAM 搬運（讀取延遲 40 cycle），**不含 CPU、相機和影像裁切**。還沒有經過 Vivado 或上板。
+All NPU times are cycle counts from RTL simulation, converted with an **assumed clock of 100 MHz**. They include DRAM transfers (40 cycles of read latency) but **not the CPU, the camera or image cropping**. Nothing has been through Vivado or run on a board yet.
 
-## 1. 要求從哪裡來
+## 1. Where the requirements come from
 
-以 ROBOTIS HX5-D20 靈巧手的視覺遙操作（[hx5-d20-teleop](https://github.com/zhewei11/hx5-d20-teleop)）為例：
+The example is vision-based teleoperation of the ROBOTIS HX5-D20 dexterous hand ([hx5-d20-teleop](https://github.com/zhewei11/hx5-d20-teleop)):
 
-| | 週期 | 內容 |
+| | Period | Contents |
 |---|---|---|
-| 慢思考 | 16.7 ms（60 FPS） | 裁切 → landmark（追丟時先跑 palm）→ 濾波 → 映射／QP → 20 個目標角度 |
-| 快動作 | 1 ms（1 kHz） | 讀回授 → 計算 → 送命令；Protocol 2.0 每次占線約 0.48 ms |
+| Slow thinking | 16.7 ms (60 FPS) | Crop → landmark (palm first if the hand was lost) → filter → mapping/QP → 20 target angles |
+| Fast action | 1 ms (1 kHz) | Read feedback → compute → send commands; Protocol 2.0 occupies the bus for about 0.48 ms each time |
 
-目前跑 30 FPS。直接改成 60 FPS 時，重新偵測的那一幀會掉，QP 也會跟不上。
+It currently runs at 30 FPS. If it were simply switched to 60 FPS, frames that have to detect the hand again would be dropped, and the QP could not keep up either.
 
-## 2. 手部追蹤（MediaPipe Lite，INT8）
+## 2. Hand tracking (MediaPipe Lite, INT8)
 
-MediaPipe Hands Lite 的 landmark 和 palm 模型，轉成全 INT8；輸出和 TFLite Micro 逐位元相同。
+These are the landmark and palm models of MediaPipe Hands Lite, converted fully to INT8. Their output is bit-exact with TFLite Micro.
 
-| 組態（占 ZCU102 的 LUT） | landmark | palm | 追蹤幀占 16.7 ms | 重新找手的幀：palm + landmark |
+| Configuration (share of the ZCU102's LUTs) | landmark | palm | Tracking frame, share of 16.7 ms | Frame that finds the hand again: palm + landmark |
 |---|---|---|---|---|
-| 8×8（7%） | 33.0 ms | 69.4 ms | 198%，不行 | 102.4 ms，不行 |
-| 1 個 16×16，512 KB（15%） | 12.0 ms | 25.5 ms | 72% | 37.5 ms，不行 |
-| 2 個 16×16，各 512 KB | 6.7 ms | 13.6 ms | 40% | 20.3 ms，不行 |
-| **4 個 16×16，各 256 KB（53%）** | **4.3 ms** | **7.8 ms** | **26%** | **12.1 ms（73%），來得及** |
+| 8×8 (7%) | 33.0 ms | 69.4 ms | 198%, too slow | 102.4 ms, too slow |
+| One 16×16, 512 KB (15%) | 12.0 ms | 25.5 ms | 72% | 37.5 ms, too slow |
+| Two 16×16, 512 KB each | 6.7 ms | 13.6 ms | 40% | 20.3 ms, too slow |
+| **Four 16×16, 256 KB each (53%)** | **4.3 ms** | **7.8 ms** | **26%** | **12.1 ms (73%), fast enough** |
 
-4 個 16×16 的 12.1 ms 換算成最低時脈約 **73 MHz**，改版前要 153 MHz。DRAM 讀取延遲從 40 增加到 200 cycle 時是 12.4 ms，400 cycle 時是 14.0 ms。
+The 12.1 ms of four 16×16 corresponds to a minimum clock of about **73 MHz**, compared with 153 MHz before the change. When the DRAM read latency rises from 40 to 200 cycles the time is 12.4 ms, and at 400 cycles it is 14.0 ms.
 
-### 為什麼不能掉幀
+### Why no frame may be dropped
 
-用遙操作的錄影重播 139,968 幀，看手指在一幀（33 ms，等於 60 FPS 掉一張時的空檔）內移動多少。掉一張影像時，指尖命令多落後約一半的距離：
+Teleoperation recordings were replayed (139,968 frames) to see how far the fingers move within one frame (33 ms, the gap left by one dropped frame at 60 FPS). When an image is dropped, the fingertip command lags by about half of that distance:
 
-| | 95% 的幀在此以內 | 99% | 最大 |
+| | 95% of the frames are within | 99% | Maximum |
 |---|---|---|---|
-| 多出來的指尖誤差 | 約 9 mm | 約 13 mm | 約 20 mm |
+| Additional fingertip error | About 9 mm | About 13 mm | About 20 mm |
 
-14.4% 的幀會多出 5 mm 以上，而捏合的容許誤差大約只有 1 mm，所以掉一幀不可接受。
+In 14.4% of the frames the additional error is 5 mm or more, while a pinch tolerates only about 1 mm. Dropping even one frame is therefore not acceptable.
 
-### 怎麼從 25.4 ms 降到 12.1 ms
+### How 25.4 ms became 12.1 ms
 
-| 改善 | 說明 |
+| Improvement | Explanation |
 |---|---|
-| 層與層之間的資料留在晶片內 | 每個陣列固定負責同樣的列，下一層直接從緩衝區讀；只有相鄰的邊界列經過 DRAM。兩個模型的 DRAM 流量從 39.1 MB 降到 5.1 MB |
-| 先算邊界列 | 其他陣列等的只是邊界，先算先送，自己接著算中間 |
-| 放不下的大張量切成條 | 展開卷積和下一層深度卷積輪流各算幾列 |
-| 第一層的 3 通道輸入 | 核心的各行摺成通道，乘法器用得滿 |
-| 雙線性放大 | 每個相位一個工作，也留在晶片內 |
-| PReLU | 斜率表在硬體內循環使用（一個新的工作旗標），一整塊一個工作 |
+| Data stays on the chip between layers | Each array is always responsible for the same rows, and the next layer reads directly from the buffer; only the rows at the boundaries go through DRAM. DRAM traffic for the two models falls from 39.1 MB to 5.1 MB |
+| Boundary rows first | The other arrays wait only for the boundary, so it is computed and sent first while the array carries on with the middle |
+| Large tensors that do not fit are cut into strips | The expansion convolution and the depthwise convolution after it take turns computing a few rows each |
+| The 3-channel input of the first layer | The kernel columns are folded into channels, which keeps the multipliers fully used |
+| Bilinear upsampling | One job per phase, also kept on the chip |
+| PReLU | The slope table is reused in a loop inside the hardware (a new job flag), so a whole tile is one job |
 
-運算單元現在有 85–87% 的時間在工作（改版前 landmark 是 45%）。
+The compute units are now busy 85–87% of the time (45% for landmark before the change).
 
-### 主機的工作：命令清單只排一次
+### Host work: the command list is scheduled only once
 
-排程本身要花時間：這台 Mac 上兩個模型共約 1.8 ms，Cortex-A53 會慢好幾倍，足以把省下的時間吃掉。同一個模型每一幀的運算和位址都相同，所以驅動程式把第一次排好的清單存起來（`npu_replay`），之後直接重送：
+Scheduling itself takes time: about 1.8 ms for the two models on this Mac, and several times longer on a Cortex-A53, enough to cancel out what was saved. A model performs the same operations at the same addresses in every frame, so the driver saves the list from the first scheduling (`npu_replay`) and afterwards just sends it again:
 
-| 這台 Mac 上，每幀 | landmark | palm |
+| On this Mac, per frame | landmark | palm |
 |---|---|---|
-| 每次重新排程 | 0.51 ms | 1.26 ms |
-| **重送存下的清單** | **0.03 ms** | **0.11 ms** |
-| 改版前（逐層執行） | 0.12 ms | 0.22 ms |
+| Scheduled again every time | 0.51 ms | 1.26 ms |
+| **Saved list sent again** | **0.03 ms** | **0.11 ms** |
+| Before the change (layer by layer) | 0.12 ms | 0.22 ms |
 
-第一幀仍要排程，所以開機時要先各跑一次 palm 和 landmark 暖機。在模擬的 Cortex-A53 上用 Linux 量，第一幀分別是 21.0 和 9.5 ms，之後每幀是 9.0 和 4.6 ms，其中 NPU 占 7.8 和 4.3 ms。
+The first frame still has to be scheduled, so run palm and landmark once each at startup as a warm-up. Measured with Linux on the simulated Cortex-A53, the first frame takes 21.0 and 9.5 ms and every later frame 9.0 and 4.6 ms, of which the NPU accounts for 7.8 and 4.3 ms.
 
-### 還有兩個會「掉幀」的地方，不在 NPU 速度
+### Two more places where frames can be lost, unrelated to NPU speed
 
-1. **手追丟的那一幀本來就沒有輸出。** 一般的 MediaPipe 流程在 landmark 信心不足時直接回傳「沒有手」，下一幀才跑 palm。NPU 再快，這一幀還是沒有座標。兩種改法：
-   - 同一幀內馬上重做：landmark → palm → landmark，共 16.4 ms，在 100 MHz 下幾乎沒有餘裕，時脈要 120 MHz 以上才安全。
-   - **每一幀都先跑 palm**，用它檢查追蹤框再跑 landmark：每幀固定 12.1 ms，沒有突發的長幀。這是建議做法，但追蹤效果和耗電還沒有評估。
-2. **影像的排隊方式。** 相機和 NPU 之間要有 1–2 幀的佇列，不能忙的時候就丟掉。這樣就算某一段偶爾超過 16.7 ms，也只是晚一點，不會少一張。各段（裁切、NPU、尾段、QP）要平行執行，每一段都小於 16.7 ms。
+1. **The frame in which the hand is lost has no output in the first place.** The usual MediaPipe flow returns "no hand" as soon as the landmark confidence is too low, and runs palm only in the next frame. However fast the NPU is, that frame has no coordinates. There are two ways to change this:
+   - Redo the work within the same frame: landmark → palm → landmark, 16.4 ms in total. That leaves almost no margin at 100 MHz; the clock should be above 120 MHz to be safe.
+   - **Run palm first in every frame** and use it to check the tracking box before landmark: a constant 12.1 ms per frame, without sudden long frames. This is what we recommend, but its tracking quality and power have not been evaluated yet.
+2. **How images are queued.** There should be a queue of 1–2 frames between the camera and the NPU, instead of discarding images while the NPU is busy. Even if a stage occasionally takes longer than 16.7 ms, the image is then only late, not lost. The stages (cropping, NPU, tail, QP) have to run in parallel, each in less than 16.7 ms.
 
-**準確度的限制：** landmark 全部用 INT8 時，3D 座標的誤差會明顯變大，最後 4 個運算（1×1 卷積、深度卷積、平均、3D 座標的全連接，共約 4.0 M 次乘加，占 2.8%）需要較高的精度。`npu_cop` 只有 INT8，所以這一段要交給 ARM 用浮點計算。粗估一顆 Cortex-A53 要 2–4 ms，**還沒有實測**。2D 座標不受影響。
+**Accuracy limit:** with landmark entirely in INT8, the error of the 3D coordinates grows noticeably. The last 4 operations (1×1 convolution, depthwise convolution, mean, and the fully connected layer for the 3D coordinates; about 4.0 M multiply-accumulates or 2.8% in total) need higher precision. `npu_cop` only has INT8, so the ARM has to compute this part in floating point. A rough estimate is 2–4 ms on one Cortex-A53; **this has not been measured**. The 2D coordinates are not affected.
 
-## 3. 關節映射：MLP 和 QP
+## 3. Joint mapping: MLP and QP
 
-現在的瓶頸是拇指的 QP（二次規劃）：實測每幀 16.1 ms。做法是用 QP 當老師，離線重算 39 段錄影、147,026 幀的答案，訓練 MLP 模仿；測試用 6 段沒看過的錄影，指標沿用 hx5-d20-teleop 的程式。
+The bottleneck today is the QP (quadratic program) for the thumb, measured at 16.1 ms per frame. The experiment used the QP as the teacher: the answers for 39 recordings with 147,026 frames were recalculated offline, and an MLP was trained to imitate them. The test uses 6 recordings that the MLP has not seen, and the metrics come from the code in hx5-d20-teleop.
 
-9,000 幀、其中 3,850 幀在捏合：
+9,000 frames, 3,850 of them pinching:
 
-| 做法 | 碰到要捏的手指 | 手指互相穿透超過 1 mm 的幀 | 拇指指尖和現有 QP 的差（平均） |
+| Method | Touches the finger to be pinched | Frames where fingers penetrate each other by more than 1 mm | Thumb tip distance from the present QP (mean) |
 |---|---|---|---|
-| 現在：30 FPS，每幀 3 步 | 93.0% | 0% | — |
-| 30 FPS，每幀 1 步 | 86.1% | 1.9% | 4.0 mm |
-| **60 FPS，每幀 1 步** | **90.8%** | **0.2%** | **2.1 mm** |
-| MLP（114 K 參數） | 45–50% | 15–17% | 12–13 mm |
-| MLP 先猜，QP 修 1 步 | 62–65% | 15–18% | 8–9 mm |
+| Today: 30 FPS, 3 steps per frame | 93.0% | 0% | — |
+| 30 FPS, 1 step per frame | 86.1% | 1.9% | 4.0 mm |
+| **60 FPS, 1 step per frame** | **90.8%** | **0.2%** | **2.1 mm** |
+| MLP (114 K parameters) | 45–50% | 15–17% | 12–13 mm |
+| MLP guesses first, QP corrects with 1 step | 62–65% | 15–18% | 8–9 mm |
 
-- **MLP 不合格，不是硬體問題。** INT8 和浮點的誤差相同；加大網路、加入上一幀的狀態、加重捏合誤差都沒有明顯改善。QP 的答案和它走過的路徑、碰撞限制有關，單看當下的手形學不到。
-- **QP 每幀 1 步就能上 60 FPS。** 這台 Mac 上中位數從約 14 ms 降到約 5 ms，最慢 1% 約 9 ms。60 FPS 的影像是用 30 FPS 錄影內插出來的，**沒有在實體手上試過**；要用之前請先走手部專案自己的安全測試。
-- **只改 QP 還不夠。** 目前量到 MediaPipe 8.9、深度 4.5、控制器 2.0 ms，加上 QP 約 5 ms 仍有約 20 ms，超過 16.7 ms。MediaPipe 要和後面平行執行，或移到 NPU。以上都是 Mac 的時間；**QP、深度和控制器在 ZCU102 的 Cortex-A53 上要多久還沒有測**，預期比 Mac 慢，這是整條流程能不能到 60 FPS 的最大未知數。
-- **MLP 的 NPU 時間：** 25 K 參數在 8×8 上 0.08 ms，114 K 參數 0.33 ms。如果以後有更好的訓練方法，硬體不是障礙。
+- **The MLP is not good enough, and the hardware is not the reason.** INT8 and floating point have the same error. A larger network, adding the previous frame's state, and a higher weight on the pinch error all brought no clear improvement. The QP's answer depends on the path it has taken and on the collision limits, which cannot be learned from the current hand shape alone.
+- **With 1 step per frame, the QP can run at 60 FPS.** On this Mac the median falls from about 14 ms to about 5 ms, and the slowest 1% takes about 9 ms. The 60 FPS images were interpolated from 30 FPS recordings, and this **has not been tried on a real hand**. Before using it, go through the hand project's own safety tests.
+- **Changing the QP alone is not enough.** MediaPipe takes 8.9, depth 4.5 and the controller 2.0 ms at present. With about 5 ms for the QP the total is still about 20 ms, more than 16.7 ms. MediaPipe has to run in parallel with the rest or move to the NPU. All of these are times on a Mac. **How long the QP, depth and controller take on the Cortex-A53 of a ZCU102 has not been measured.** We expect it to be slower than the Mac, and this is the largest unknown for the whole pipeline at 60 FPS.
+- **NPU time of the MLP:** 0.08 ms on 8×8 with 25 K parameters and 0.33 ms with 114 K. If a better training method turns up later, the hardware will not stand in the way.
 
-## 4. 1 kHz 時序網路
+## 4. A 1 kHz time-series network
 
-控制迴圈每 1 ms 要算完一次。這裡只看 NPU 趕不趕得上，用一個約 26 K 參數的因果時序網路量測。這個網路不在儲存庫裡。
+The control loop has to finish one computation every 1 ms. This section only looks at whether the NPU is fast enough, measured with a causal time-series network of about 26 K parameters. The network is not in the repository.
 
-| 每 1 ms 一次的計算時間 | 8×8 | 4 個 16×16 |
+| Compute time of one step every 1 ms | 8×8 | Four 16×16 |
 |---|---|---|
-| DRAM 讀取延遲 40 cycle | **0.14 ms（14%）** | 0.08 ms |
-| DRAM 延遲 10 倍 | 0.29 ms | — |
-| 隨機的 DRAM 時序（最慢的一次） | 0.31 ms | — |
+| DRAM read latency of 40 cycles | **0.14 ms (14%)** | 0.08 ms |
+| 10 times the DRAM latency | 0.29 ms | — |
+| Random DRAM timing (slowest step) | 0.31 ms | — |
 
-輸出和 TFLite Micro 整段計算逐位元相同。加上回授和命令占線的 0.48 ms，同一個 1 ms 內還剩約 0.2–0.4 ms 給控制器。控制器在 Cortex-R5 上的時間還沒量；作業系統、驅動程式和清快取的部分在 R5 上約 8 µs，系統忙碌時約 21 µs（[npu_firmware.md](npu_firmware.md) 第 3 節）。
+The output is bit-exact with TFLite Micro computing the whole sequence at once. Together with the 0.48 ms that feedback and commands occupy the bus, about 0.2–0.4 ms of the same 1 ms is left for the controller. The controller's time on a Cortex-R5 has not been measured yet. The operating system, driver and cache maintenance take about 8 µs on the R5, or about 21 µs on a busy system ([npu_firmware.md](npu_firmware.md) section 3).
 
-逐段推論的做法、對模型的要求，以及用自己的網路量測的指令，見 [npu_realtime.md](npu_realtime.md)。
+For how streaming inference works, what it requires of a model, and the commands to measure your own network, see [npu_realtime.md](npu_realtime.md).
 
-## 5. 兩顆 NPU 的配置
+## 5. Configuration with two NPUs
 
-NPU 的命令清單執行到一半不能插隊，所以快任務要等的時間，等於慢任務最長的一份清單。資料留在晶片內之後，一份清單涵蓋很多層，時間也變長：
+Nothing can be inserted in the middle of an NPU command list, so a fast task has to wait for as long as the longest list of the slow task. Now that data stays on the chip, one list covers many layers and takes longer:
 
-| 正在跑 | 4 個 16×16 上最長的一份 |
+| Running | Longest list on four 16×16 |
 |---|---|
 | landmark | 4.2 ms |
 | palm | **5.9 ms** |
 
-另外，控制用的網路權重要一直留在晶片內緩衝區，和視覺共用時會被蓋掉。所以建議分開：
+In addition, the weights of the control network should stay in the on-chip buffer all the time, where a vision model sharing the NPU would overwrite them. We therefore recommend separate NPUs:
 
-| | 慢思考 | 快動作 |
+| | Slow thinking | Fast action |
 |---|---|---|
-| NPU | 4 個 16×16 | 1 個 8×8 |
-| 處理器 | Cortex-A53 + Linux | Cortex-R5 + FreeRTOS，避開 Linux 的時間抖動。兩套韌體已寫好，比較見 [npu_firmware.md](npu_firmware.md) |
-| 工作 | 手部追蹤、QP、ECG | 時序網路、控制、命令送出 |
-| 占用 | 4.3／16.7 ms，重新找手時 12.1／16.7 ms | 0.14–0.31／1 ms |
-| ZCU102 的 LUT／BRAM／DSP | 53%／49%／51% | 7%／17%／4% |
+| NPU | Four 16×16 | One 8×8 |
+| Processor | Cortex-A53 + Linux | Cortex-R5 + FreeRTOS, which avoids Linux's jitter. Both firmwares are written; see [npu_firmware.md](npu_firmware.md) for the comparison |
+| Work | Hand tracking, QP, ECG | Time-series network, control, sending commands |
+| Time used | 4.3/16.7 ms, or 12.1/16.7 ms when finding the hand again | 0.14–0.31/1 ms |
+| LUT / BRAM / DSP of the ZCU102 | 53% / 49% / 51% | 7% / 17% / 4% |
 
-合計約 LUT 60%、BRAM 66%、DSP 55%（Yosys 預估，不含 DDR 控制器和匯流排；LUT 偏高，時脈要等 Vivado 才知道）。兩顆是同一份 RTL，只差參數。
+Together this is about 60% of the LUTs, 66% of the BRAM and 55% of the DSPs (Yosys estimate, without the DDR controller and the interconnect; LUT use is on the high side, and the clock speed will only be known after Vivado). Both NPUs are the same RTL with different parameters.
 
-### 兩顆同時存取 DRAM
+### Both accessing DRAM at the same time
 
-把兩顆 NPU 的 RTL 接到同一個 DRAM 模型一起模擬（`make npu-two`）：視覺那顆不停地跑 palm，控制那顆照固定週期跑第 4 節的時序網路。下表是控制那顆 40 次裡**最慢的一次**，單位 ms（100 MHz）。測試時每 0.25 ms 就算一次，比實際的 1 ms 密，讓兩顆更常撞在一起。
+The RTL of both NPUs was connected to one DRAM model and simulated together (`make npu-two`): the vision NPU runs palm without stopping, while the control NPU runs the time-series network of section 4 at a fixed period. The table shows the **slowest of 40 steps** on the control NPU, in ms (100 MHz). The test computes a step every 0.25 ms, more often than the real 1 ms, so that the two NPUs collide more often.
 
-| DRAM 可用頻寬 | 控制單獨跑 | 先到先服務 | 兩顆輪流 | 控制優先 |
+| Available DRAM bandwidth | Control alone | First come, first served | Taking turns | Control has priority |
 |---|---|---|---|---|
 | 12 GB/s | 0.142 | 0.144 | 0.142 | 0.142 |
 | 3.2 GB/s | 0.142 | 0.162 | 0.144 | 0.144 |
 | 1.6 GB/s | 0.143 | 0.201 | 0.159 | 0.146 |
-| **最壞的鄰居**（大 NPU 只搬資料、不運算），3.2 GB/s | 0.142 | 0.251 | 0.146 | 0.144 |
-| **最壞的鄰居**，1.6 GB/s | 0.143 | **0.360** | 0.163 | 0.146 |
+| **Worst neighbor** (the large NPU only moves data and computes nothing), 3.2 GB/s | 0.142 | 0.251 | 0.146 | 0.144 |
+| **Worst neighbor**, 1.6 GB/s | 0.143 | **0.360** | 0.163 | 0.146 |
 
-- **1 kHz 來得及：** 跑真實的視覺模型時最慢 0.20 ms，最壞的鄰居也只有 0.36 ms，都低於 1 ms。
-- **視覺那顆幾乎不受影響：** 和它單獨跑相比，一幀最多慢 0.7%。
-- **DRAM 頻寬充裕時怎麼排都可以；** 頻寬吃緊時，讓控制那顆優先效果最好。Zynq 的 DDR 控制器可以替不同的埠設定優先權。
-- 這裡只有兩顆 NPU 在搶。真實系統還有 ARM、相機和顯示，也還沒有用真正的 DDR4 控制器驗證，所以仍要預留餘裕。
+- **1 kHz meets its deadline:** 0.20 ms at most next to a real vision model, and only 0.36 ms next to the worst neighbor, both below 1 ms.
+- **The vision NPU is hardly affected:** a frame is at most 0.7% slower than when it runs alone.
+- **With plenty of DRAM bandwidth, any arbitration works.** When bandwidth is tight, giving the control NPU priority works best. The DDR controller of a Zynq can set priorities for its ports.
+- Only the two NPUs compete here. A real system also has the ARM, a camera and a display, and this has not been verified with a real DDR4 controller, so leave a margin.
 
-**同一個程式輪流跑 palm 和 landmark：** 2026-12-25 的檢查發現舊驅動程式載入第二個模型就會當掉，已修正並加進固定測試（[npu_coprocessor.md](npu_coprocessor.md) 第 8 節）。
+**Running palm and landmark in turn from the same program:** the review on 2026-12-25 found that the old driver crashed when a second model was loaded. This is fixed and now part of the regular tests ([npu_coprocessor.md](npu_coprocessor.md) section 8).
 
-## 6. ECG（ybc 模型）
+## 6. ECG (ybc models)
 
-[QT_ai_assistant](https://github.com/zhewei11/QT_ai_assistant) 的 `ecg/src/ybc` 有 5 個模型，都轉成 INT8 並在 NPU 上跑過，兩種大小的輸出都和 TFLite Micro 逐位元相同。用 MIT-BIH 測試，校正只用訓練集（DS1）的 11 筆，準確度用測試集（DS2）的 22 筆。
+`ecg/src/ybc` in [QT_ai_assistant](https://github.com/zhewei11/QT_ai_assistant) has 5 models. All were converted to INT8 and run on the NPU, and at both sizes the output is bit-exact with TFLite Micro. The test data is MIT-BIH: calibration uses only 11 records of the training set (DS1), and accuracy uses the 22 records of the test set (DS2).
 
-**心拍分類（N／S／V，49,281 拍，心拍位置用標註）**
+**Heartbeat classification (N/S/V, 49,281 beats, beat positions taken from the annotations)**
 
-| 模型 | 參數 | 準確率：浮點 → INT8 | S 靈敏度／精確度（INT8） | V 靈敏度／精確度（INT8） | 每拍，8×8 | 4 個 16×16 |
+| Model | Parameters | Accuracy: floating point → INT8 | S sensitivity/precision (INT8) | V sensitivity/precision (INT8) | Per beat, 8×8 | Four 16×16 |
 |---|---|---|---|---|---|---|
-| `icentia_mitbih_ds1_finetuned_73_93`（專案目前用的） | 171 K | 95.87% → 95.87% | 31.8%／58.0% | 90.2%／95.7% | 0.66 ms | 0.26 ms |
-| `icentia_only_171431` | 171 K | 91.97% → 91.83% | 66.8%／45.8% | 93.7%／60.0% | 0.66 ms | 0.26 ms |
-| `icentia_repvgg_8771` | **8.8 K** | 91.99% → 91.92% | 59.4%／38.6% | 88.7%／63.9% | **0.19 ms** | **0.07 ms** |
+| `icentia_mitbih_ds1_finetuned_73_93` (the one the project uses now) | 171 K | 95.87% → 95.87% | 31.8%/58.0% | 90.2%/95.7% | 0.66 ms | 0.26 ms |
+| `icentia_only_171431` | 171 K | 91.97% → 91.83% | 66.8%/45.8% | 93.7%/60.0% | 0.66 ms | 0.26 ms |
+| `icentia_repvgg_8771` | **8.8 K** | 91.99% → 91.92% | 59.4%/38.6% | 88.7%/63.9% | **0.19 ms** | **0.07 ms** |
 
-- **RepVGG：** 每個區塊的三條分支合併成一個卷積，浮點輸出不變。INT8 模型只有 17 KB，和浮點版有 99.36% 的心拍判定相同。
-- 它抓到的 S 類比較多，但誤報也多：判成 S 的有六成不是 S。它沒有用 MIT-BIH 微調，`only` 版也是，所以不能直接說架構比較差。
+- **RepVGG:** the three branches of each block are merged into one convolution, and the floating-point output does not change. The INT8 model is only 17 KB and gives the same decision as the floating-point version for 99.36% of the beats.
+- It finds more class S beats but also raises more false alarms: six out of ten beats that it labels S are not S. It was not fine-tuned on MIT-BIH, and neither was the `only` version, so this does not show that the architecture is worse.
 
-**R 波偵測（150 ms 內算對）**
+**R-peak detection (correct within 150 ms)**
 
-| 模型 | 靈敏度／精確度：浮點 | INT8 | 每秒 ECG 的 NPU 時間，8×8 | 4 個 16×16 |
+| Model | Sensitivity/precision: floating point | INT8 | NPU time per second of ECG, 8×8 | Four 16×16 |
 |---|---|---|---|---|
-| U-Net（`icentia_unet_rpeak_wo_skip`） | 89.48%／98.21% | 89.46%／98.22% | **1.0 ms**（每 2 秒算一段 2.04 ms） | 0.3 ms |
-| 雙向 LSTM（`ecg2rr/lstm.h5`） | 88.28%／99.32% | 88.12%／98.98% | **437 ms**（每 1 秒算一段 4 秒的窗） | 194 ms |
+| U-Net (`icentia_unet_rpeak_wo_skip`) | 89.48%/98.21% | 89.46%/98.22% | **1.0 ms** (2.04 ms for a segment every 2 seconds) | 0.3 ms |
+| Bidirectional LSTM (`ecg2rr/lstm.h5`) | 88.28%/99.32% | 88.12%/98.98% | **437 ms** (a 4-second window every 1 second) | 194 ms |
 
-**R 波偵測建議用 U-Net。** 兩者準確度相近，但 LSTM 的運算慢 400 倍以上：每一段有 4,000 個時間步，每步都要等前一步算完，權重也要從 DRAM 重讀。雙向 LSTM 還要等整段收完才能算。前後處理用專案自己的程式（`main.py`、`main_unet.py`、`ecg2rr/detector.py`）。
+**We recommend the U-Net for R-peak detection.** The accuracy of the two is similar, but the LSTM takes more than 400 times as long: each segment has 4,000 time steps, every step has to wait for the previous one, and the weights are read from DRAM again each time. A bidirectional LSTM also cannot start until the whole segment has arrived. Pre- and post-processing use the project's own code (`main.py`, `main_unet.py`, `ecg2rr/detector.py`).
 
-**漏掉的心拍幾乎都是前處理造成的，不是模型。** 專案會把振幅超過 3 mV 或低於 0.1 mV 的那一秒清成零，而測試集有 11.3% 的心拍落在這些秒數裡（紀錄 213 幾乎全部）。只把上限從 3 mV 放寬到 10 mV，其他不變：
+**Almost all missed heartbeats are caused by the preprocessing, not by the model.** The project sets a whole second to zero when its amplitude is above 3 mV or below 0.1 mV, and 11.3% of the beats in the test set fall into such seconds (almost all of record 213). Raising only the upper limit from 3 mV to 10 mV, with everything else unchanged:
 
-| U-Net（INT8） | 靈敏度 | 精確度 |
+| U-Net (INT8) | Sensitivity | Precision |
 |---|---|---|
-| 上限 3 mV（現在） | 89.46% | 98.22% |
-| 上限 10 mV | **99.92%** | **99.55%** |
+| Upper limit 3 mV (now) | 89.46% | 98.22% |
+| Upper limit 10 mV | **99.92%** | **99.55%** |
 
-這是 MIT-BIH 的結果。實際裝置的雜訊和增益不同，上限要用自己的資料再確認。
+These are results on MIT-BIH. A real device has different noise and gain, so confirm the limit with your own data.
 
-**即時化要改的是演算法，不是硬體：**
-- RR 特徵用到之後 30 拍。只用過去的心拍時，準確率降到 95.30%，**S 的靈敏度從 31.8% 掉到 13.3%**，要用因果的特徵重新訓練。
-- 每拍要等 R 波後 0.5 秒的波形；濾波是前後各跑一次的零相位濾波，即時時要換成因果濾波器。
-- S 類本來就弱（約三分之二抓不到），這是原模型的特性。結果只能當篩檢訊號，不是診斷。
+**Going to real time means changing the algorithm, not the hardware:**
+- The RR features use the next 30 beats. With past beats only, accuracy falls to 95.30% and **the sensitivity for S falls from 31.8% to 13.3%**, so the model has to be retrained with causal features.
+- Each beat needs the waveform up to 0.5 seconds after the R peak. The filter is a zero-phase filter that runs forward and backward; real-time use needs a causal filter instead.
+- Class S is weak to begin with (about two thirds are missed), which is a property of the original model. Treat the results as a screening signal, not as a diagnosis.
 
-## 7. 重跑
+## 7. Running it again
 
-資料和權重都在各自的專案裡，這裡只讀取。
+The data and weights stay in their own projects and are only read here.
 
 ```bash
-make npu-apps                                    # 本文的模型，8×8，和 TFLite Micro 逐位元比對
-make npu-apps N=16 CORES=4 KB=256 XB=16          # 4 個 16×16
-make npu-two                                     # 視覺和 1 kHz 控制各用一顆 NPU，共用一個 DRAM，約 4 分鐘
-make npu-stream                                  # 4 個即時網路，逐段推論（npu_realtime.md）
+make npu-apps                                    # the models in this document, 8×8, compared bit for bit with TFLite Micro
+make npu-apps N=16 CORES=4 KB=256 XB=16          # four 16×16
+make npu-two                                     # one NPU for vision and one for 1 kHz control, sharing one DRAM, about 4 minutes
+make npu-stream                                  # 4 real-time networks, streaming inference (npu_realtime.md)
 ```
 
-模型放在 `build/npu/apps/`。重新產生的步驟：
+The models are in `build/npu/apps/`. To produce them again:
 
-| 步驟 | 程式（`npu_soc/apps/`） |
+| Step | Program (`npu_soc/apps/`) |
 |---|---|
-| ECG：MIT-BIH → 輸入、標籤、浮點答案、權重 | `ecg_data.py`（用 ECG 專案的 Python 環境） |
-| ECG：重建、INT8、準確度 | `make_ecg.py`、`write_input.py`、`ecg_causal.py`（TensorFlow） |
-| ECG：LSTM 的 R 波模型 | `ecg_lstm.py`（準備資料用 ECG 專案的環境，轉檔用 TensorFlow） |
-| QP 老師：每段錄影一個檔 | `retarget_teacher.py`（要用手部專案的**副本**，因為工具會寫快取） |
-| MLP：訓練、INT8 | `train_retarget.py`（TensorFlow） |
-| QP、MLP 的比較 | `retarget_eval.py` |
+| ECG: MIT-BIH → inputs, labels, floating-point answers, weights | `ecg_data.py` (with the ECG project's Python environment) |
+| ECG: rebuild, INT8, accuracy | `make_ecg.py`, `write_input.py`, `ecg_causal.py` (TensorFlow) |
+| ECG: the LSTM model for R peaks | `ecg_lstm.py` (the ECG project's environment to prepare the data, TensorFlow to convert) |
+| QP teacher: one file per recording | `retarget_teacher.py` (use a **copy** of the hand project, because its tools write a cache) |
+| MLP: training, INT8 | `train_retarget.py` (TensorFlow) |
+| Comparison of QP and MLP | `retarget_eval.py` |
 
-手部的兩個 INT8 模型和第 4 節的時序網路不在這個儲存庫裡。沒有手部模型時，`npu-two` 無法執行，`npu-apps` 和 `npu-cop-shared` 只跑資料夾裡有的模型，其他 `make npu-*` 目標不受影響。`npu-two` 的控制網路預設是公開的 `dstcn_causal`，每 1 ms 算一次，所以數字和第 5 節的表不同；用 `CONTROL=` 和 `PERIOD=` 可以換成自己的網路和週期。手部模型要自己把 MediaPipe 的 `hand_landmark_lite.tflite` 和 `palm_detection_lite.tflite` 轉成全 INT8，放進 `build/npu/apps/`；輸入用 `npu_soc/model/make_inputs.py` 產生。
+The two INT8 hand models and the time-series network of section 4 are not in this repository. Without the hand models, `npu-two` cannot run, and `npu-apps` and `npu-cop-shared` run only the models that are in the folder; the other `make npu-*` targets are not affected. By default, the control network of `npu-two` is the public `dstcn_causal` with one step every 1 ms, so its numbers differ from the table in section 5. Use `CONTROL=` and `PERIOD=` to select your own network and period. For the hand models, convert MediaPipe's `hand_landmark_lite.tflite` and `palm_detection_lite.tflite` fully to INT8 yourself and put them in `build/npu/apps/`; `npu_soc/model/make_inputs.py` generates the inputs.

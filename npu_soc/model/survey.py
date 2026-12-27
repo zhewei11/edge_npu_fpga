@@ -186,7 +186,7 @@ class Net:
 
 
 def yolov8n(size):
-    m = Net(f"物件偵測 YOLOv8n {size}", size, size, 3)
+    m = Net(f"Object detection YOLOv8n {size}", size, size, 3)
 
     def c2f(x, c, n, short):
         y = m.split(m.conv(x, c))
@@ -214,7 +214,7 @@ def yolov8n(size):
 
 
 def mobilefacenet():
-    m = Net("人臉辨識 MobileFaceNet 112", 112, 112, 3)
+    m = Net("Face recognition MobileFaceNet 112", 112, 112, 3)
     x = m.conv(m.x, 64, 3, 2)
     x = m.conv(x, 64, 3, dw=True)
     for t, c, n, s in ((2, 64, 5, 2), (4, 128, 1, 2), (2, 128, 6, 1), (4, 128, 1, 2), (2, 128, 2, 1)):
@@ -246,16 +246,17 @@ def measured_face():
     return None
 
 
-# file under build/npu, name, inferences per second that count as real time, simulation in build/npu/bench
-ZOO = [("ad_autoencoder", "異音偵測 AutoEncoder"), ("kws_ds_cnn", "關鍵字喚醒 DS-CNN"), ("ic_resnet8", "ResNet-8"),
-       ("person_detect", "person_detect"), ("vww_mobilenet", "有無人物 MobileNetV1 0.25")]
-FILES = [("tf2_mobilenet_v2_1.0_224_ptq", "影像分類 MobileNetV2 224"), ("movenet_single_pose_lightning_ptq", "姿態 MoveNet Lightning 192"),
-         ("tf2_ssd_mobilenet_v2_coco17_ptq", "物件偵測 SSD-MobileNetV2 300"), ("tfhub_tf2_resnet_50_imagenet_ptq", "影像分類 ResNet-50 224")]
-RATE = {"異音偵測 AutoEncoder": 10, "關鍵字喚醒 DS-CNN": 10, "人臉辨識 MobileFaceNet 112": 5}      # others: 30 per second
+# file under build/npu and name in the table (None: only used by --check), simulation in build/npu/bench
+ZOO = [("ad_autoencoder", "Anomalous sound AutoEncoder"), ("kws_ds_cnn", "Keyword spotting DS-CNN"), ("ic_resnet8", None),
+       ("person_detect", None), ("vww_mobilenet", "Person presence MobileNetV1 0.25")]
+FILES = [("tf2_mobilenet_v2_1.0_224_ptq", "Image classification MobileNetV2 224"), ("movenet_single_pose_lightning_ptq", "Human pose MoveNet Lightning 192"),
+         ("tf2_ssd_mobilenet_v2_coco17_ptq", "Object detection SSD-MobileNetV2 300"), ("tfhub_tf2_resnet_50_imagenet_ptq", "Image classification ResNet-50 224")]
+# inferences per second that count as real time
+RATE = {"Anomalous sound AutoEncoder": 10, "Keyword spotting DS-CNN": 10, "Face recognition MobileFaceNet 112": 5}      # others: 30 per second
 
 
 # simulated with the same layers and random weights (make npu-arch)
-SAME_LAYERS = {"人臉辨識 MobileFaceNet 112": "mobilefacenet_112_sdram", "物件偵測 YOLOv8n 320": "yolov8n_320_sdram"}
+SAME_LAYERS = {"Face recognition MobileFaceNet 112": "mobilefacenet_112_sdram", "Object detection YOLOv8n 320": "yolov8n_320_sdram"}
 
 
 def llm(name, dim, hidden, layers, kv, vocab, rate):
@@ -276,8 +277,8 @@ def check():
 def main():
     if "--check" in sys.argv:
         return check()
-    graphs = [(tflite(NPU / f"zoo/{f}.tflite", n), measured(f)) for f, n in ZOO if n[0] > "z"]
-    graphs.append((tflite(NPU / "blazeface_int8.tflite", "人臉偵測 BlazeFace 128"), measured_face()))
+    graphs = [(tflite(NPU / f"zoo/{f}.tflite", n), measured(f)) for f, n in ZOO if n]
+    graphs.append((tflite(NPU / "blazeface_int8.tflite", "Face detection BlazeFace 128"), measured_face()))
     graphs += [(tflite(NPU / f"survey/{f}.tflite", n), measured(f + "_sdram")) for f, n in FILES]
     for net in (mobilefacenet(), yolov8n(320), yolov8n(640)):
         print(f"{net.g.name}: rebuilt with {net.params / 1e6:.2f} M parameters, {sum(o[3].get('macs', 0) for o in net.g.ops) / 1e6:.0f} M MACs")
@@ -294,13 +295,13 @@ def main():
         out.append(r)
     out.append(llm("LLM stories15M", 288, 768, 6, 288, 32000, 5) | dict(cycles=6.11e6, simulated=True))
     out.append(llm("LLM SmolLM2-135M", 576, 1536, 30, 192, 49152, 5) | dict(simulated=False))
-    print(f"{'':28s} {'input':>8s} {'weights':>8s} {'MMAC':>7s} {'tensors':>8s} {'SDRAM/inf':>9s} | {'ms':>7s} {'per s':>6s} | rate  MB/s   MMAC/s  MACs@100MHz")
+    print(f"{'':38s} {'input':>8s} {'weights':>8s} {'MMAC':>7s} {'tensors':>8s} {'SDRAM/inf':>9s} | {'ms':>7s} {'per s':>6s} | rate  MB/s   MMAC/s  MACs@100MHz")
     for r in out:
         r["ms"] = 1e3 * r["cycles"] / CLK
         r["per_s"] = 1e3 / r["ms"]
         r["need_mbs"] = r["dram"] * r["rate"] / 1e6
         r["need_macs"] = r["npu"] * 64 * r["rate"] / 100e6       # MAC units at 100 MHz, at the same utilisation
-        print(f"{r['name']:28s} {r['input'] / 1e3:7.0f}K {r['weights'] / 1e6:7.2f}M {r['macs'] / 1e6:7.1f} {r['peak'] / 1e6:7.2f}M {r['dram'] / 1e6:8.2f}M | "
+        print(f"{r['name']:38s} {r['input'] / 1e3:7.0f}K {r['weights'] / 1e6:7.2f}M {r['macs'] / 1e6:7.1f} {r['peak'] / 1e6:7.2f}M {r['dram'] / 1e6:8.2f}M | "
               f"{r['ms']:7.1f} {r['per_s']:6.1f} | {r['rate']:3d} {r['need_mbs']:6.0f} {r['macs'] * r['rate'] / 1e6:8.0f} {r['need_macs']:8.0f}  {'simulated' if r['simulated'] else 'projected'}"
               + (f" (cycle model {100 * r['model_cycles'] / r['cycles'] - 100:+.0f}%)" if r['simulated'] and 'model_cycles' in r else ''))
     (NPU / "survey.json").write_text(json.dumps(out, indent=1, ensure_ascii=False))

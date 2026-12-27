@@ -1,141 +1,141 @@
-# 開源 NPU 評估：能不能取代自製 NPU
+# Open-source NPUs: can one replace the custom NPU?
 
-目標晶片 Cyclone V 5CEFA9F23I7N（113,560 ALM、1,220 M10K、342 DSP）。評估日期 2026-12-23。
+Target chip: Cyclone V 5CEFA9F23I7N (113,560 ALMs, 1,220 M10K, 342 DSPs). Evaluated on 2026-12-23.
 
-## 1. 結論
+## 1. Conclusion
 
-需求（2026-12-23 確認）：**要能跑很多種模型，U-Net、ResNet 和 self-attention／transformer 必須能跑**；小型 LLM 是加分項。
+Requirement (confirmed on 2026-12-23): **it has to run many kinds of model, and U-Net, ResNet and self-attention/transformers are mandatory**. Small LLMs are a bonus.
 
-**我們查過的開源 NPU，沒有一個能在 5CEA9 上同時跑這三類模型。目前唯一做到的是 `npu_soc/`：開源的 LiteX ＋ VexRiscv ＋ TFLite Micro，加上自製 NPU。**
+**None of the open-source NPUs we examined can run all three of these on a 5CEA9. So far only `npu_soc/` does: the open-source LiteX + VexRiscv + TFLite Micro, together with a custom NPU.**
 
-| | ResNet | U-Net | self-attention／transformer | 放得進 5CEA9 |
+| | ResNet | U-Net | Self-attention / transformer | Fits in a 5CEA9 |
 |---|---|---|---|---|
-| **自製 NPU ＋ TFLite Micro** | **可以**，模擬 0.39 s（ResNet-18，128×128）、2.1 s（ResNet-50，224×224） | **可以**，模擬 0.14–0.19 s（96×96）、0.70 s（MobileNetV2 骨幹，128×128） | **可以**，模擬 0.24 s（時序）、0.38 s（ViT）、0.77 s（Swin） | **可以**（7–9 K ALM） |
-| NVDLA nv_small | 可以，NVIDIA 驗證過 | 未確認 | **不行** | 可以，但偏滿（59–77%） |
-| ztachip | 要自己加運算 | 要自己加運算 | 只有內建的 LLM／ViT 引擎 | 可以（35–47%） |
-| Coral NPU | 可以 | 可以 | 可以 | **不行**，約需 3 倍以上（304–364%） |
+| **Custom NPU + TFLite Micro** | **Yes**, simulated: 0.39 s (ResNet-18, 128×128), 2.1 s (ResNet-50, 224×224) | **Yes**, simulated: 0.14–0.19 s (96×96), 0.70 s (MobileNetV2 backbone, 128×128) | **Yes**, simulated: 0.24 s (time series), 0.38 s (ViT), 0.77 s (Swin) | **Yes** (7–9 K ALMs) |
+| NVDLA nv_small | Yes, verified by NVIDIA | Not confirmed | **No** | Yes, but tight (59–77%) |
+| ztachip | You have to add operations | You have to add operations | Only its built-in LLM/ViT engine | Yes (35–47%) |
+| Coral NPU | Yes | Yes | Yes | **No**, needs about 3 times the chip or more (304–364%) |
 
-- **NVDLA 不能跑 self-attention。** 它沒有兩個中間資料相乘的運算，nv_small 也沒有查表單元。U-Net 方面，編譯器沒有放大層；INT8 反卷積在官方的功能表標示支援，在 roadmap 卻列為待辦。
-- **ztachip 只能載入 8 種 TFLite 運算子**，沒有最大池化、全連接、反卷積、放大、softmax 和矩陣相乘，所以標準的 ResNet、U-Net、transformer 檔案都不能直接用。它的 attention 只寫在自己的 LLM 引擎裡。
-- **如果只需要小型 LLM，ztachip 才是值得先試的開源選項**（見第 5 節）。
+- **NVDLA cannot run self-attention.** It has no operation that multiplies two intermediate results, and nv_small has no lookup table unit either. As for U-Net, the compiler has no upsampling layer. INT8 deconvolution is listed as supported in the official feature table but as still to be done in the roadmap.
+- **ztachip can load only 8 TFLite operators.** It has no max pooling, fully connected, deconvolution, upsampling, softmax or matrix multiplication, so standard ResNet, U-Net and transformer files cannot be used directly. Its attention exists only inside its own LLM engine.
+- **If you only need small LLMs, ztachip is the open-source option to try first** (see section 5).
 
-建議：
+Recommendations:
 
-1. **以 `npu_soc/` 為主線**，下一步用 Quartus 編譯並上板。它的風險是「還沒上過板」，這一步直接處理。
-2. **自製部分盡量小，其餘都用開源。** 自製的只有約 660 行 RTL、驅動程式和 TFLM 的運算 kernel；CPU、匯流排、記憶體控制器、模型執行環境都是開源專案。運算的標準答案來自 Google 的 TFLite Micro，不是我們自己定義的。
-3. **如果仍然不想維護自製 NPU，就要換板子**：換到放得下 Coral NPU 的大型 FPGA。我們查過的專案中，沒有放得進 5CEA9 又能跑這三類模型的。
+1. **Keep `npu_soc/` as the main line** and next build it with Quartus and run it on a board. Its risk is that it has never been on a board, and this step addresses that directly.
+2. **Keep the custom part as small as possible and use open source for the rest.** Only about 660 lines of RTL, the driver and the TFLM operator kernels are custom; the CPU, bus, memory controller and model runtime are open-source projects. The reference results come from Google's TFLite Micro, not from our own definition.
+3. **If you still do not want to maintain a custom NPU, you need another board**: a large FPGA that has room for the Coral NPU. None of the projects we examined both fits in a 5CEA9 and runs all three kinds of model.
 
-**用開源 NPU 能省下的是核心設計與核心驗證，省不掉整合驗證**：匯流排橋接、時脈跨域、外部記憶體、驅動程式和上板，不論選哪個都要自己做。
+**An open-source NPU saves you the core design and its verification, but not the integration work**: bus bridges, clock domain crossings, external memory, drivers and bringing it up on a board are up to you whichever one you choose.
 
-## 2. 驗證狀況
+## 2. State of verification
 
-| 專案 | 專案自帶的驗證 | 我們實際跑過的 |
+| Project | Verification that comes with the project | What we actually ran |
 |---|---|---|
-| **NVDLA nv_small** | 85 個 trace 測試（含預期 CRC）、UVM 測試平台、覆蓋率與測試計畫 | **81/81 個適用測試通過**，每個都實際比對 CRC（`make nvdla-official`，1–2 分鐘）。另外 4 個測的是 nv_small 沒有的單元，不適用。先前也用 8 個網路和隨機背壓測過 |
-| **Coral NPU** | 131 個 cocotb 測試、UVM（需商用模擬器）、隨機指令測試、CI | 沒有跑 |
-| **ztachip** | 在板子上執行的逐層隨機測試，與 C 參考程式比對；CI 只編譯軟體 | 只做了合成，**沒有跑模擬** |
-| **CFU-Playground** | Python 單元測試 | `hps_accel` 48 個、`mnv2_first` 20 個，全部通過 |
-| **自製 NPU** | — | 12,000 個基本運算和 44,615 個運算子的隨機測試，與 TFLite Micro 參考運算逐位元一致；33 個 TFLite 模型（19 個預訓練、14 個隨機權重）、2 個 LLM 與 PC 版逐位元一致。都是模擬 |
+| **NVDLA nv_small** | 85 trace tests (with expected CRCs), a UVM test bench, coverage and a test plan | **81/81 applicable tests pass**, each with its CRC actually compared (`make nvdla-official`, 1–2 minutes). The other 4 are for units that nv_small does not have. Earlier we also tested it with 8 networks and random back-pressure |
+| **Coral NPU** | 131 cocotb tests, UVM (needs a commercial simulator), random instruction tests, CI | Not run |
+| **ztachip** | Random tests layer by layer on the board, compared with a C reference; its CI only compiles the software | Synthesis only, **no simulation** |
+| **CFU-Playground** | Python unit tests | 48 for `hps_accel` and 20 for `mnv2_first`, all pass |
+| **Custom NPU** | — | 12,000 random tests of basic operations and 44,615 of operators, bit-exact with TFLite Micro's reference operators; 33 TFLite models (19 pretrained, 14 with random weights) and 2 LLMs, bit-exact with the PC version. All in simulation |
 
-**NVIDIA 的測試平台有一個錯誤**：它在這台 Mac 上會略過 CRC 比對，仍然印出 PASS（`nvdla.cpp` 先刪除資料再讀取）。[nvdla_official_tests.py](../tools/sim/nvdla_official_tests.py) 在複本中修正，並要求每個測試真的比對過 CRC 才算通過。為確認檢查有效，我們對其中 7 個測試故意改錯 CRC，7 個都正確地失敗。
+**NVIDIA's test bench has a bug**: on this Mac it skips the CRC comparison and still prints PASS (`nvdla.cpp` deletes the data before reading it). [nvdla_official_tests.py](../tools/sim/nvdla_official_tests.py) fixes this in a copy, and counts a test as passed only if its CRC was really compared. To make sure the check works, we changed the CRC of 7 tests on purpose, and all 7 failed as they should.
 
-## 3. 資源需求
+## 3. Resource requirements
 
-### NPU 本身（Yosys 合成到 Cyclone V，±20%）
+### The NPU alone (synthesized for Cyclone V with Yosys, ±20%)
 
-| NPU | ALM | M10K | MLAB | DSP | 說明 |
+| NPU | ALM | M10K | MLAB | DSP | Notes |
 |---|---|---|---|---|---|
-| NVDLA nv_small | 60–76 K | 194 | 308 | 約 45 | 64 MAC |
-| ztachip（4 pcore 版） | 35–43 K | 314 | 264 | 約 28 | **已含 VexRiscv CPU 與周邊**；不含 6 個浮點運算單元 |
-| 自製 NPU | 3.9–4.6 K | 38 | 290 | 28 | 64 MAC |
-| CFU `hps_accel` | 2.7–3.2 K | 11 | 0 | 14 | 只加速 4×4 卷積與全連接，第一層還綁定固定的影像寬度 |
-| CFU `mnv2_first` | 1.4–1.7 K | 32 | 0 | 5 | 只加速 1×1 卷積 |
-| Coral NPU（含向量單元，`RvvCoreMiniAxi`） | **345–413 K** | 144 | 606 | 約 124 | **放不下**，是晶片容量的 3 倍以上。逐模組合成，沒有跨模組最佳化，會偏高；但不足以改變結論 |
+| NVDLA nv_small | 60–76 K | 194 | 308 | About 45 | 64 MACs |
+| ztachip (4 pcore version) | 35–43 K | 314 | 264 | About 28 | **Includes a VexRiscv CPU and peripherals**; without its 6 floating-point units |
+| Custom NPU | 3.9–4.6 K | 38 | 290 | 28 | 64 MACs |
+| CFU `hps_accel` | 2.7–3.2 K | 11 | 0 | 14 | Accelerates only 4×4 convolution and fully connected layers; the first layer is also tied to a fixed image width |
+| CFU `mnv2_first` | 1.4–1.7 K | 32 | 0 | 5 | Accelerates only 1×1 convolution |
+| Coral NPU (with its vector unit, `RvvCoreMiniAxi`) | **345–413 K** | 144 | 606 | About 124 | **Does not fit**: more than 3 times the capacity of the chip. Synthesized module by module without optimization across modules, so the figure is too high, but not by enough to change the conclusion |
 
-### 整套系統（含 CPU、匯流排、DDR3 控制器）
+### The whole system (with CPU, bus and DDR3 controller)
 
-| 系統 | ALM | M10K | DSP | 外部記憶體 |
+| System | ALM | M10K | DSP | External memory |
 |---|---|---|---|---|
-| NVDLA ＋ LiteX/VexRiscv | **67–88 K（59–77%）** | 約 350（29%） | 約 47 | **必須**，DDR3 |
-| ztachip | **40–53 K（35–47%）** | 約 330（27%） | 約 31 | **必須**，DDR3 |
-| 自製 NPU ＋ LiteX/VexRiscv | **7.4–8.8 K（7–8%）** | 947（78%） | 30 | 選配；約 0.4 MB 以下的模型不需要 |
+| NVDLA + LiteX/VexRiscv | **67–88 K (59–77%)** | About 350 (29%) | About 47 | **Required**, DDR3 |
+| ztachip | **40–53 K (35–47%)** | About 330 (27%) | About 31 | **Required**, DDR3 |
+| Custom NPU + LiteX/VexRiscv | **7.4–8.8 K (7–8%)** | 947 (78%) | 30 | Optional; not needed for models below about 0.4 MB |
 
-系統值是把量到的各部分相加，**沒有把整套系統一起合成**。其中這幾項是假設：
+The system figures add up the parts that were measured; **the whole system was not synthesized together**. These parts are assumptions:
 
-- DDR3 控制器加橋接 2–6 K ALM、10–20 個 M10K；每 1 個 MLAB 另占 10 個 ALM。
-- ztachip 的浮點單元（4 個加減、2 個乘）共 1–2 K ALM，改用 Altera 浮點 IP。
-- NVDLA 系統配 128 KB 晶片內記憶體給 CPU。
+- DDR3 controller and bridge: 2–6 K ALMs and 10–20 M10K; each MLAB takes another 10 ALMs.
+- ztachip's floating-point units (4 adders/subtractors, 2 multipliers): 1–2 K ALMs in total, using Altera's floating-point IP instead.
+- The NVDLA system has 128 KB of on-chip memory for the CPU.
 
-ALM 超過約 75% 後，Quartus 常難以收斂時脈，所以 NVDLA 的上限值有風險。同樣是 64 MAC，NVDLA 的邏輯約是自製 NPU 的 15 倍，但每週期的乘加數相同，所以不會因此更快。
+Above about 75% of the ALMs, Quartus often has trouble meeting timing, so the upper end of the NVDLA range is risky. With the same 64 MACs, NVDLA needs about 15 times as much logic as the custom NPU, but it performs the same number of multiply-accumulates per cycle, so it is not faster.
 
-### 只有公開數字的專案
+### Projects with published figures only
 
-| 專案 | 公開資源 | 來源平台 |
+| Project | Published resources | Platform |
 |---|---|---|
-| openTPU | 156–213 K LUT | Kintex-7 480T，兩通道 DDR3 |
-| Gemmini 8×8 | 90 K LUT、149 DSP，52.6 MHz | XCVU19P |
-| Gemmini 16×16 | 246 K LUT、171 DSP，47.6 MHz | XCVU19P |
+| openTPU | 156–213 K LUTs | Kintex-7 480T, two DDR3 channels |
+| Gemmini 8×8 | 90 K LUTs, 149 DSPs, 52.6 MHz | XCVU19P |
+| Gemmini 16×16 | 246 K LUTs, 171 DSPs, 47.6 MHz | XCVU19P |
 
-openTPU 和 Gemmini 16×16 遠大於這顆晶片。Gemmini 8×8 的邏輯或許放得進去，但論文沒說是否含 Rocket CPU，而且在高階 FPGA 上也只有 52.6 MHz，換到 Cyclone V 會更慢，所以沒有列入候選。
+openTPU and Gemmini 16×16 are far larger than this chip. The logic of Gemmini 8×8 might fit, but the paper does not say whether it includes the Rocket CPU. It also reaches only 52.6 MHz on a high-end FPGA and would be slower still on a Cyclone V, so it is not a candidate.
 
-## 4. 軟體與模型
+## 4. Software and models
 
-| | 模型輸入 | 能加速的運算 | LLM | 現況 |
+| | Model input | Operations accelerated | LLM | State |
 |---|---|---|---|---|
-| **NVDLA** | 只有 **Caffe** | 卷積、池化、ReLU、LRN | 否 | 編譯器 2021 年後沒更新；只有 x86 版，要在容器中執行。nv_small 沒有查表單元，sigmoid、SiLU 要在 CPU 上算 |
-| **ztachip** | TFLite（UINT8／INT8）、自有 LLM 格式 | 8 種 TFLite 運算子：卷積、深度卷積、加法、平均池化、串接、logistic、reshape、物件偵測後處理 | SmolLM2-135M、SmolVLM2-256M；作者稱 Arty 上 8 tokens/s | 2026-12-22 仍在更新，主要由一人維護。新運算子要用它自己的語言寫 |
-| **Coral NPU** | TFLite（LiteRT-Micro） | RISC-V 向量指令，覆蓋最廣 | 有 Gemma 運算核心 | Google 維護 |
-| **CFU-Playground** | TFLite Micro，其他運算子由 CPU 執行 | 依加速器而定 | 否 | 自稱早期原型 |
-| **自製 NPU** | TFLite Micro，其他運算子由 CPU 執行 | 見 [litex_npu_evaluation.md](litex_npu_evaluation.md) | Llama 架構小模型 | 由我們維護 |
+| **NVDLA** | Only **Caffe** | Convolution, pooling, ReLU, LRN | No | The compiler has not been updated since 2021 and exists only for x86, so it has to run in a container. nv_small has no lookup table unit, so sigmoid and SiLU run on the CPU |
+| **ztachip** | TFLite (UINT8/INT8), its own LLM format | 8 TFLite operators: convolution, depthwise convolution, addition, average pooling, concatenation, logistic, reshape, object detection post-processing | SmolLM2-135M, SmolVLM2-256M; the author reports 8 tokens/s on an Arty | Still being updated on 2026-12-22, mainly maintained by one person. New operators have to be written in its own language |
+| **Coral NPU** | TFLite (LiteRT-Micro) | RISC-V vector instructions, the widest coverage | Has kernels for Gemma | Maintained by Google |
+| **CFU-Playground** | TFLite Micro; other operators run on the CPU | Depends on the accelerator | No | Describes itself as an early prototype |
+| **Custom NPU** | TFLite Micro; other operators run on the CPU | See [litex_npu_evaluation.md](litex_npu_evaluation.md) | Small models with the Llama architecture | Maintained by us |
 
-不採用的專案：
+Projects that we ruled out:
 
-- **Tensil**：2024 年已封存，官網網域已轉到別的網站。
-- **openTPU**：語言模型的驗證很完整（實板與模擬逐位元一致），但不支援影像模型，也放不進這顆晶片。
-- **CFU-Playground 的現成加速器**：為單一模型訂做，不通用。
-- **NEureka／NE16、Vicuna**：需要特定的匯流排或 CPU，要重做整合。
-- **RedMulE、tiny-tpu、hls4ml／FINN**：分別是只有浮點、沒有授權條款的教學專案，以及每個模型要重新產生硬體。
+- **Tensil**: archived in 2024, and its website's domain now points to another site.
+- **openTPU**: its verification for language models is thorough (the board and the simulation are bit-exact), but it does not support vision models and does not fit in this chip.
+- **The ready-made accelerators in CFU-Playground**: built for a single model, not general.
+- **NEureka/NE16, Vicuna**: need a specific bus or CPU, so the integration would have to be redone.
+- **RedMulE, tiny-tpu, hls4ml/FINN**: respectively floating point only, a teaching project without license terms, and a flow that generates new hardware for each model.
 
-## 5. 若仍要選 ztachip，要面對的風險
+## 5. The risks of choosing ztachip anyway
 
-- **時脈。** 它需要兩個時脈（125／250 MHz）。上游 README 附的 Vivado 報告在 Artix-7 100T 上**時序未過**（差 1.85 ns），用掉 58,335／63,400 LUT。Cyclone V 上大概要降頻，速度會跟著下降；降多少要等 Quartus 結果。
-- **移植。** 上游的 Altera 版只有 4 個記憶體模組，還缺 6 種：雙時脈記憶體、浮點乘法、浮點加減、移位器、時脈同步與 latch。JTAG 也要從 Xilinx 換成 Altera 的。
-- **驗證。** 沒有可自動執行的 RTL 回歸測試，移植後要自己建立。它的隨機測試可以沿用。
-- **模型覆蓋。** 只有 8 種運算子。標準 ResNet、U-Net 和 transformer 都要先用它自己的語言補寫運算核心，再自己驗證。
-- **維護。** 主要依賴一位作者。
+- **Clock speed.** It needs two clocks (125/250 MHz). The Vivado report in the upstream README shows that **timing is not met** on an Artix-7 100T (by 1.85 ns), with 58,335 of 63,400 LUTs used. On a Cyclone V the clocks would probably have to be lowered, and the speed would drop with them. How far will only be known from Quartus.
+- **Porting.** The upstream Altera version has only 4 memory modules. Another 6 are missing: dual-clock memory, floating-point multiplication, floating-point addition/subtraction, shifters, clock synchronization and latches. The JTAG also has to change from Xilinx to Altera.
+- **Verification.** There is no RTL regression test that runs automatically, so you would have to build one after porting. Its random tests can be reused.
+- **Model coverage.** Only 8 operators. For standard ResNet, U-Net and transformer models, you first have to write the missing kernels in its own language and then verify them yourself.
+- **Maintenance.** It depends mainly on one author.
 
-## 6. 建議步驟
+## 6. Suggested steps
 
-1. 用 Quartus 編譯 `npu_soc/`，確認 ALM、M10K 和時脈。不需要板子，但需要 Windows 或 Linux 電腦。
-2. 對照電路圖設定腳位，先上板跑不需要外部記憶體的人臉偵測，和模擬的 CRC 比對。
-3. 接上外部記憶體，跑 ResNet、U-Net、transformer，同樣比對 CRC。模型在 0.4 MB 以上才需要這一步。
-4. 換成自己訓練的模型，量 INT8 後的準確度。
+1. Build `npu_soc/` with Quartus to confirm the ALMs, M10K and clock speed. This needs a Windows or Linux computer but no board.
+2. Set the pins according to the schematic. On the board, first run face detection, which needs no external memory, and compare its CRC with the simulation.
+3. Connect the external memory and run ResNet, U-Net and a transformer, again comparing the CRCs. Only models above 0.4 MB need this step.
+4. Switch to models that you have trained yourself and measure their accuracy in INT8.
 
-第 1 或第 2 步不過，再回頭考慮換板子。
+If step 1 or 2 fails, reconsider changing the board.
 
-## 7. 重現方式
+## 7. How to reproduce this
 
 ```bash
-make nvdla-official        # NVIDIA 官方 nv_small 測試，1–2 分鐘
-make fpga-estimate-cv      # NVDLA 的 Cyclone V 資源
-make npu-estimate          # 自製 NPU 與 SoC 的資源
-make npu-test              # 自製 NPU 的隨機測試
-make npu-arch              # ResNet、U-Net、transformer 等 14 個標準架構的全系統模擬
-make npu-public            # 11 個常用的預訓練模型
+make nvdla-official        # NVIDIA's official nv_small tests, 1–2 minutes
+make fpga-estimate-cv      # Cyclone V resources of NVDLA
+make npu-estimate          # resources of the custom NPU and the SoC
+make npu-test              # random tests of the custom NPU
+make npu-arch              # full-system simulation of 14 standard architectures, such as ResNet, U-Net and transformers
+make npu-public            # 11 common pretrained models
 ```
 
-ztachip（commit `bb7347f1`）、CFU-Playground（`7f8ec414`）和 Coral NPU（release M3-2026-04-27）的合成是一次性的量測，沒有放進 repo。做法：
+The synthesis runs of ztachip (commit `bb7347f1`), CFU-Playground (`7f8ec414`) and the Coral NPU (release M3-2026-04-27) were one-off measurements and are not in the repository. They were done like this:
 
-- ztachip：GHDL 轉成 Verilog，再用 `synth_intel_alm`；記憶體依參數換算成 M10K／MLAB。
-- CFU：Amaranth 0.4.5 輸出 RTLIL。
-- Coral：sv2v 轉換後逐模組合成。Cyclone V 沒有「非同步載入」暫存器，改寫成暫存器加多工器，只適合用來估面積。
+- ztachip: converted to Verilog with GHDL, then `synth_intel_alm`; memories were converted to M10K/MLAB according to their parameters.
+- CFU: RTLIL output from Amaranth 0.4.5.
+- Coral: converted with sv2v, then synthesized module by module. Cyclone V has no registers with asynchronous load, so these were rewritten as a register plus a multiplexer, which is only suitable for estimating area.
 
-## 來源
+## Sources
 
-- NVDLA：<https://github.com/nvdla/hw>、<https://github.com/nvdla/sw>
-- ztachip：<https://github.com/ztachip/ztachip>
-- Coral NPU：<https://github.com/google-coral/coralnpu>
-- CFU-Playground：<https://github.com/google/CFU-Playground>
-- openTPU：<https://github.com/FeSens/openTPU>
-- Gemmini：<https://github.com/ucb-bar/gemmini>、<https://www.mdpi.com/1424-8220/23/5/2380>
-- Tensil：<https://github.com/tensil-ai/tensil>
+- NVDLA: <https://github.com/nvdla/hw>, <https://github.com/nvdla/sw>
+- ztachip: <https://github.com/ztachip/ztachip>
+- Coral NPU: <https://github.com/google-coral/coralnpu>
+- CFU-Playground: <https://github.com/google/CFU-Playground>
+- openTPU: <https://github.com/FeSens/openTPU>
+- Gemmini: <https://github.com/ucb-bar/gemmini>, <https://www.mdpi.com/1424-8220/23/5/2380>
+- Tensil: <https://github.com/tensil-ai/tensil>
