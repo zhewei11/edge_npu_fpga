@@ -9,18 +9,18 @@
 //   errors                 a transfer outside of the NPU's memory and a list that takes too long: the driver has to notice, and the next list has to work
 //   load 0|1               other work at the same time
 //   memory                 latency of caches and DRAM as software sees them
+//   link .., serve ..      Linux and FreeRTOS at the same time: link_linux.cc, link_r5.cc
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <new>
 
+#include "app.h"
 #include "npu_cop.h"
 #include "npu_fuser.h"
 #include "npu_kernels.h"
-#include "os.h"
 #include "platform.h"
-#include "stream.h"
 #include "tensorflow/lite/micro/kernels/micro_ops.h"
 #include "tensorflow/lite/micro/micro_interpreter.h"
 #include "tensorflow/lite/micro/micro_mutable_op_resolver.h"
@@ -30,7 +30,7 @@ extern "C" {
 uint8_t npu_stage[NPU_STAGE_BYTES + 2048 + 64] NPU_DMA __attribute__((aligned(64)));
 uint32_t plat_cycles(void) { return uint32_t(os_ns()); }        // the kernels' profiler
 }
-namespace {
+int failures;
 void out(const char* f, ...) {
   char s[240];
   va_list ap;
@@ -39,16 +39,18 @@ void out(const char* f, ...) {
 }
 
 // ---------------------------------------------------------------- package
+namespace {
 struct Entry { char name[56]; uint32_t at, bytes; };
 struct Package { char magic[8]; uint32_t count, npu; Entry e[1]; };      // npu: which one FreeRTOS uses
 const Package* pack;
+}  // namespace
 const uint8_t* find(const char* name, const char* suffix, uint32_t* bytes) {
   char full[80];
   snprintf(full, sizeof full, "%s%s", name, suffix);
   for (uint32_t i = 0; i < pack->count; i++) if (!strcmp(pack->e[i].name, full)) return *bytes = pack->e[i].bytes, reinterpret_cast<const uint8_t*>(pack) + pack->e[i].at;
   return *bytes = 0, nullptr;
 }
-const uint8_t* npu_file(const char* name, const char* suffix, uint32_t* bytes) {      // where the NPU can read it
+static const uint8_t* npu_file(const char* name, const char* suffix, uint32_t* bytes) {        // where the NPU can read it
   const uint8_t* p = find(name, suffix, bytes);
   if (!p || os_package_reachable()) return p;
   void* q = os_npu_memory(*bytes);
@@ -56,8 +58,7 @@ const uint8_t* npu_file(const char* name, const char* suffix, uint32_t* bytes) {
 }
 
 // ---------------------------------------------------------------- statistics
-int compare(const void* a, const void* b) { const uint32_t x = *static_cast<const uint32_t*>(a), y = *static_cast<const uint32_t*>(b); return x < y ? -1 : x > y; }
-struct Us { char s[16]; };
+static int compare(const void* a, const void* b) { const uint32_t x = *static_cast<const uint32_t*>(a), y = *static_cast<const uint32_t*>(b); return x < y ? -1 : x > y; }
 Us us(uint64_t ns) { Us u; return snprintf(u.s, sizeof u.s, "%u.%02u", unsigned(ns / 1000), unsigned(ns / 10 % 100)), u; }
 void spread(const char* what, uint32_t* t, uint32_t n) {       // sorts t
   uint64_t sum = 0;
@@ -66,7 +67,7 @@ void spread(const char* what, uint32_t* t, uint32_t n) {       // sorts t
   out("%s: n %u, us: min %s, mean %s, median %s, 99%% %s, 99.9%% %s, max %s\n", what, unsigned(n), us(t[0]).s, us(sum / n).s, us(t[n / 2]).s, us(t[uint64_t(n) * 99 / 100]).s,
       us(t[uint64_t(n) * 999 / 1000]).s, us(t[n - 1]).s);
 }
-uint32_t crc32(const void* data, size_t n) {
+static uint32_t crc32(const void* data, size_t n) {
   uint32_t c = ~0u;
   for (auto p = static_cast<const uint8_t*>(data); n--;) {
     c ^= *p++;
@@ -74,9 +75,9 @@ uint32_t crc32(const void* data, size_t n) {
   }
   return ~c;
 }
-int failures;
 
 // ---------------------------------------------------------------- whole models
+namespace {
 struct Around : tflite::MicroProfilerInterface {               // tells the fuser which operator runs, and measures the operators
   npu::Fuser* fuser = nullptr;
   struct Row { const char* tag; uint32_t n; uint64_t ns, run; } rows[24];
@@ -101,8 +102,9 @@ using Ops = npu::Resolver<64>;
 void add_operators(Ops& ops) {
 #include MODEL_OPS                                             // written by model/gen_ops.py: the operators of all models in the package
 }
+}  // namespace
 
-void run_model(const char* name, uint32_t frames) {
+void run_model(const char* name, uint32_t frames, Frames* each) {
   uint32_t bytes, in_bytes, crc_bytes;
   const uint8_t *file = npu_file(name, ".tflite", &bytes), *input = find(name, ".in", &in_bytes), *crcs = find(name, ".crc", &crc_bytes);
   if (!file || !input || !crcs) return failures++, out("model %s: not in the package\n", name);
@@ -134,12 +136,14 @@ void run_model(const char* name, uint32_t frames) {
     }
     if (f == warm) around.used = 0;
     if (f + 1 == frames) interp->Reset();                      // a network with a state (LSTM): the reference has seen only this frame
+    if (each) each->before(f);
     const uint64_t t1 = os_ns(), r1 = os_run_ns, m1 = os_cache_ns;
     const uint32_t c1 = npu_busy_cycles, l1 = npu_lists;
     ok = interp->Invoke() == kTfLiteOk;
     if (fuser->Finish()) ok = false;
     const uint64_t t2 = os_ns();
     t[f] = uint32_t(t2 - t1);
+    if (each && ok) each->after(f, interp->output(0)->data.uint8, uint32_t(interp->output(0)->bytes));
     if (!f) first = t2 - t1;
     if (f >= warm) run += os_run_ns - r1, npu += npu_busy_cycles - c1, n_lists += npu_lists - l1, cache += os_cache_ns - m1;
   }
@@ -167,65 +171,78 @@ void run_model(const char* name, uint32_t frames) {
 }
 
 // ---------------------------------------------------------------- hop by hop
-struct Loop {
-  stream_t s;
-  const uint8_t *in, *ref;
-  uint32_t bi, bo, hops, *took, *done, bad, errors;
-  uint64_t start;
-};
-bool lists_ahead = true;
-void hop(void* arg, uint32_t k) {
-  Loop& l = *static_cast<Loop*>(arg);
-  const uint64_t t = os_ns();
-  const uint32_t h = k % l.hops;
-  memcpy(stream_in(&l.s, nullptr), l.in + h * l.bi, l.bi);
-  if (stream_run(&l.s)) l.errors++, npu_recover();
-  else if (memcmp(stream_out(&l.s, nullptr), l.ref + h * l.bo, l.bo)) l.bad++;
-  l.took[k] = uint32_t(os_ns() - t);
-  if (h + 1 == l.hops) stream_reset(&l.s);                     // the recording begins again; a real loop never does this: run_loop() leaves the next hop out
-}
-void run_loop(const char* name, uint32_t hz, uint32_t n) {
+static bool lists_ahead = true;
+bool loop_open(Loop& l, const char* name) {
   uint32_t bytes, in_bytes, ref_bytes;
-  const uint8_t* file = npu_file(name, ".stream", &bytes);
-  Loop l = {};
+  const uint8_t* const file = npu_file(name, ".stream", &bytes);
   l.in = find(name, ".in", &in_bytes), l.ref = find(name, ".ref", &ref_bytes);
-  if (!file || !l.in || !l.ref) return failures++, out("loop %s: not in the package\n", name);
+  if (!file || !l.in || !l.ref) return failures++, out("%s: not in the package\n", name), false;
   void* const memory = os_npu_memory(stream_bytes(file, 1));
-  if (!memory || stream_open(&l.s, file, 1, memory)) return failures++, out("loop %s: does not run on this NPU\n", name);
-  stream_in(&l.s, &l.bi), stream_out(&l.s, &l.bo), l.hops = in_bytes / l.bi;
-  uint32_t warm, recorded = 0;
-  const uint64_t t0 = os_ns();
+  if (!memory || stream_open(&l.s, file, 1, memory)) return failures++, out("%s: does not run on this NPU\n", name), false;
+  stream_in(&l.s, &l.bytes_in), stream_out(&l.s, &l.bytes_out), l.hops = in_bytes / l.bytes_in;
   if (lists_ahead) {
+    const uint64_t t0 = os_ns();
     const size_t before = os_npu_memory_mark(0), room = 16 << 20;
     void* const lists = os_npu_memory(room);
-    recorded = lists ? stream_record(&l.s, lists, room) : 0, os_npu_memory_mark(before + recorded);
-    out("loop %s: %u KB of command lists for %u hops, written in %s us\n", name, unsigned(recorded / 1024), unsigned(l.s.phases), us(os_ns() - t0).s);
+    const uint32_t recorded = lists ? stream_record(&l.s, lists, room) : 0;
+    os_npu_memory_mark(before + recorded);
+    out("%s: %u KB of command lists for %u hops, written in %s us\n", name, unsigned(recorded / 1024), unsigned(l.s.phases), us(os_ns() - t0).s);
     if (!recorded) failures++;
   }
-  l.took = &warm, hop(&l, 0), stream_reset(&l.s);              // the first time is slower than any other: caches and pages are cold
-  l.took = static_cast<uint32_t*>(malloc(4 * n)), l.done = static_cast<uint32_t*>(malloc(4 * n));
-  uint32_t* const late = static_cast<uint32_t*>(malloc(4 * n));
+  loop_hop(l, 0), stream_reset(&l.s);                          // the first time is slower than any other: caches and pages are cold
+  return true;
+}
+int loop_hop(Loop& l, uint32_t h) {
+  memcpy(stream_in(&l.s, nullptr), l.in + h * l.bytes_in, l.bytes_in);
+  return stream_run(&l.s);
+}
+bool loop_same(const Loop& l, uint32_t h) { return !memcmp(stream_out(&l.s, nullptr), l.ref + h * l.bytes_out, l.bytes_out); }
+
+namespace {
+struct Hops { Loop* l; uint32_t n, *took, *late, bad, errors; };
+int timed_loop_hop(void* arg, uint32_t k, uint32_t late) {
+  const uint64_t t = os_ns();
+  Hops& r = *static_cast<Hops*>(arg);
+  const uint32_t h = k % r.l->hops;
+  if (loop_hop(*r.l, h)) r.errors++, npu_recover();
+  else if (!loop_same(*r.l, h)) r.bad++;
+  r.late[k] = late, r.took[k] = uint32_t(os_ns() - t);
+  if (h + 1 == r.l->hops) stream_reset(&r.l->s);               // the recording begins again; a real loop never does this: run_loop() leaves the next hop out
+  return k + 1 < r.n;
+}
+void run_loop(const char* name, uint32_t hz, uint32_t n) {
+  Loop l;
+  if (!loop_open(l, name)) return;
+  uint32_t* const done = static_cast<uint32_t*>(malloc(4 * n));
+  Hops r = {&l, n, static_cast<uint32_t*>(calloc(n, 4)), static_cast<uint32_t*>(calloc(n, 4)), 0, 0};
   const uint32_t period = 1000000000u / hz, c0 = npu_busy_cycles, l0 = npu_lists;
   const uint64_t r0 = os_run_ns, m0 = os_cache_ns;
-  if (os_periodic(period, n, hop, &l, late)) return failures++, out("loop %s: no periodic task\n", name);
+  if (os_periodic(period, timed_loop_hop, &r)) return failures++, out("loop %s: no periodic task\n", name);
   uint32_t missed = 0, m = 0;
   uint64_t all = 0;
   for (uint32_t i = 0; i < n; i++) {
-    all += l.took[i];
+    all += r.took[i];
     if (i && i % l.hops == 0) continue;                        // may have waited for stream_reset()
-    late[m] = late[i], l.took[m] = l.took[i], l.done[m] = late[m] + l.took[m], missed += l.done[m] > period, m++;
+    r.late[m] = r.late[i], r.took[m] = r.took[i], done[m] = r.late[m] + r.took[m], missed += done[m] > period, m++;
   }
-  if (l.bad || l.errors) failures++;
+  if (r.bad || r.errors) failures++;
   const uint64_t npu = uint64_t(npu_busy_cycles - c0) * 1000 / os_npu_mhz, cache = os_cache_ns - m0, run = os_run_ns - r0;
   out("loop %s at %u Hz: %s, %u of %u hops later than their period; us per hop: %s = NPU %s + caches %s + system %s + CPU %s; %u lists\n", name, unsigned(hz),
-      l.bad || l.errors ? "WRONG" : "bit-exact", unsigned(missed), unsigned(m), us(all / n).s, us(npu / n).s, us(cache / n).s, us((run - npu - cache) / n).s, us((all - run) / n).s, unsigned((npu_lists - l0) / n));
-  spread("  wake-up after the timer", late, m), spread("  hop, start to end", l.took, m), spread("  timer to result", l.done, m);
-  npu_pin(nullptr, 0), free(late), free(l.took), free(l.done);
+      r.bad || r.errors ? "WRONG" : "bit-exact", unsigned(missed), unsigned(m), us(all / n).s, us(npu / n).s, us(cache / n).s, us((run - npu - cache) / n).s, us((all - run) / n).s,
+      unsigned((npu_lists - l0) / n));
+  spread("  wake-up after the timer", r.late, m), spread("  hop, start to end", r.took, m), spread("  timer to result", done, m);
+  npu_pin(nullptr, 0), free(r.late), free(r.took), free(done);
+}
+struct Wakeups { uint32_t n, *late; };
+int wakeup(void* arg, uint32_t k, uint32_t late) {
+  const Wakeups& w = *static_cast<Wakeups*>(arg);
+  w.late[k] = late;
+  return k + 1 < w.n;
 }
 void run_timer(uint32_t hz, uint32_t n) {
-  uint32_t* const late = static_cast<uint32_t*>(malloc(4 * n));
-  if (os_periodic(1000000000u / hz, n, [](void*, uint32_t) {}, nullptr, late)) return failures++, out("timer: no periodic task\n");
-  spread("timer wake-up", late, n), free(late);
+  Wakeups w = {n, static_cast<uint32_t*>(calloc(n, 4))};
+  if (os_periodic(1000000000u / hz, wakeup, &w)) return failures++, out("timer: no periodic task\n");
+  spread("timer wake-up", w.late, n), free(w.late);
 }
 
 // ---------------------------------------------------------------- the operating system's share
@@ -323,6 +340,9 @@ extern "C" void app_run(void) {
     else if (sscanf(line, "lists %u", &a) == 1) lists_ahead = a;
     else if (!strcmp(line, "memory")) run_memory();
     else if (!strcmp(line, "errors")) run_errors();
+#ifndef NO_LINK
+    else if (link_command(line)) { }
+#endif
     else if (k && line[0] != '#') failures++, out("? %s\n", line);
     os_npu_memory_mark(mark ? mark : ~size_t(0));
   }

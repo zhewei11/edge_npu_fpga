@@ -12,7 +12,7 @@ Audience: firmware and system engineers who have to decide which operating syste
 |---|---|
 | Which one runs models faster? | **They are almost the same.** On the same A53, Linux takes only 0–4% longer than FreeRTOS (8×8) or 0–13% longer (four 16×16, where everything above 5% is either a small model under 2 ms or ViT) |
 | How much does the processor matter? | **Far more than the operating system.** The same model takes 1.0–2.1 times as long on the R5 as on the A53 (8×8), or 1.1–5.9 times as long (four 16×16). The gap is largest for models with a lot of CPU work: transformers, TCNs and LSTMs. Hand tracking at 60 FPS meets its deadline on the A53, with about 3 ms left for cropping and the QP; on the R5 it would drop frames |
-| Is 1 kHz on time? | **Both meet the deadline, and the RTOS is much steadier.** The slowest of 4,000 consecutive steps on a busy system: 292 µs for FreeRTOS on the R5, 339 µs for PREEMPT_RT Linux, 742 µs for standard Linux |
+| Is 1 kHz on time? | **Both meet the deadline, and the RTOS is much steadier.** The slowest of 4,000 consecutive steps on a busy system: 295 µs for FreeRTOS on the R5, 339 µs for PREEMPT_RT Linux, 742 µs for standard Linux |
 | What goes wrong most easily? | **Connect the NPU to an HPC port, and give the vision program real-time priority.** On an HP port, which is not cache-coherent, a transformer on Linux is 3 times slower. At normal priority on a busy system, the slowest hand-landmark frame goes from 4.9 to 9.7 ms |
 
 **If you want to maintain only one:** choose PREEMPT_RT Linux. In simulation it also meets the 1 kHz deadline, but its worst case has to be measured on a board over a long time before you can rely on it for 1 kHz control. FreeRTOS alone is not recommended, because you would have to port most of the camera, network and file system support yourself.
@@ -145,8 +145,8 @@ The test is `dstcn_causal` on 8×8, a TCN that computes one step at a time. Ever
 | Linux, A53, own core | 4.7/11.1 | 33.9/55.9 | 283/290 | 324/**349** |
 | Linux PREEMPT_RT, A53 | 3.5/5.7 | 30.6/38.2 | 281/292 | 321/**341** |
 | Linux PREEMPT_RT, A53, own core | 4.9/8.3 | 38.1/53.2 | 283/296 | 313/**351** |
-| FreeRTOS, A53 | 1.5/2.4 | 3.0/3.9 | 275/275 | 279/**281** |
-| **FreeRTOS, R5** | 1.6/1.6 | 2.5/2.9 | 278/282 | 291/**293** |
+| FreeRTOS, A53 | 1.9/2.8 | 3.4/4.3 | 275/276 | 280/**280** |
+| **FreeRTOS, R5** | 2.0/2.0 | 2.9/3.3 | 278/283 | 295/**295** |
 
 In µs, median/maximum. **No step took longer than 1 ms**, and the NPU alone accounts for about 270 µs.
 
@@ -159,7 +159,7 @@ In µs, median/maximum. **No step took longer than 1 ms**, and the NPU alone acc
 | Linux, A53, own core | 325 | 349 | 356 | **360** | 0 |
 | Linux PREEMPT_RT, A53 | 324 | 333 | 336 | **339** | 0 |
 | Linux PREEMPT_RT, A53, own core | 313 | 342 | 351 | **352** | 0 |
-| **FreeRTOS, R5** | 291 | 292 | 292 | **292** | 0 |
+| **FreeRTOS, R5** | 295 | 295 | 295 | **295** | 0 |
 
 (In µs.)
 
@@ -176,9 +176,11 @@ This is the recommended configuration: Linux on the four A53 cores runs hand lan
 
 | | On its own | Together | Together, with extra load on Linux |
 |---|---|---|---|
-| Linux: hand landmarks, average per frame (normal priority) | 4.61 ms | 4.61 ms | 5.35 ms |
-| R5: timer wake-up latency, median/maximum | 1.6/1.6 µs | 1.6/1.7 µs | 1.6/1.7 µs |
-| R5: step finished, median/maximum | 278/282 µs | 278/283 µs | 278/283 µs |
+| Linux: hand landmarks, average per frame (normal priority) | 4.61 ms | 4.61 ms | 5.27 ms |
+| R5: timer wake-up latency, median/maximum | 2.0/2.0 µs | 2.0/2.0 µs | 2.0/2.0 µs |
+| R5: step finished, median/maximum | 278/283 µs | 278/283 µs | 278/283 µs |
+
+[npu_link.md](npu_link.md) describes how the two exchange targets, commands and states, and what happens when one of them fails.
 
 The output on both sides is bit-exact, and the speed is almost the same as when each runs on its own. **This only shows that the two can coexist. It does not show that they are unaffected when they compete for DRAM,** because the simulation does not make the processors and the NPUs compete for it. Competition between the two NPUs was tested separately in RTL, see [npu_applications.md](npu_applications.md) section 5: the slowest step of the control NPU goes from 0.14 ms to 0.20 ms.
 
@@ -256,10 +258,13 @@ The processor part was calibrated against published measurements:
 
 1. **Hardware connections:** the registers and interrupts of the NPUs have to be reachable from both the A53 and the R5. For the NPU used by the R5, we suggest connecting the registers to `M_AXI_HPM0_LPD` in the low-power domain and changing the address to match. This has not been confirmed in Vivado yet.
 2. **Boot settings for the HPC port:** cache coherency needs one register to be written in the boot image, see [npu_coprocessor.md](npu_coprocessor.md) section 9.
-3. **Device tree:** apply `npu_soc/os/linux/npu_cop.dtso` on top of the ZCU102's own device tree, and reserve 512 MB of memory for the R5.
-4. **Loading the R5:** in the simulation QEMU starts it directly. On a board, the FSBL or Linux's remoteproc has to load it.
-5. **Stopping Linux from switching off hardware that the R5 uses:** the R5 uses UART1, TTC0, TTC1 and the NPU's PL clock. The official ZCU102 device tree enables UART1, which has to be disabled. After startup, Linux also turns off clocks that no driver uses. Add the kernel parameter `clk_ignore_unused`, or let the R5 register its use with the PMU firmware.
-6. **Communication between Linux and the R5:** not written yet. Targets computed by the slow side have to reach the 1 kHz loop, for example through shared memory plus an inter-processor interrupt. Published measurements show about 1–2 µs, far below 1 ms.
+3. **Device tree:** apply `npu_cop.dtso` and `r5_link.dtso` (both in `npu_soc/os/linux/`) on top of the ZCU102's own device tree. The second one reserves 512 MB of memory for the R5 and describes the link to it. Both apply to the kernel's tree, but have not been booted on a board.
+4. **Loading the R5:** in the simulation QEMU starts it directly. On a board, the FSBL or Linux's remoteproc has to load it. U-Boot uses the same memory by default, see [npu_link.md](npu_link.md) section 7.
+5. **Stopping Linux from switching off hardware that the R5 uses:** the R5 uses UART1, TTC0, TTC1 and the PL clock of its NPU.
+   - `r5_link.dtso` keeps Linux's drivers away from the serial port and the timers.
+   - After startup, Linux turns off clocks that none of its drivers uses. Add the kernel parameter `clk_ignore_unused`, or let the R5 register its use with the PMU firmware.
+   - Give the R5's NPU a PL clock of its own, for example `pl_clk1`. If both NPUs share one, removing Linux's NPU driver can stop both, and the R5 hangs at its next access.
+6. **Communication between Linux and the R5:** written and tested in the simulation, see [npu_link.md](npu_link.md). Section 7 there lists what it needs on a board.
 7. **The application itself:** the camera, communication with the actuators and the actual control program are outside the scope of this work.
 
 ## 9. Running it again
@@ -268,6 +273,7 @@ The processor part was calibrated against published measurements:
 make npu-deps os-deps     # third-party source code, compilers, QEMU (os-deps is about 0.7 GB)
 make os-build             # QEMU, the NPU's RTL, both firmwares (building Linux needs Docker)
 make os-test              # the four systems, plus both running together, about 1 minute
+make os-link              # the link between Linux and the R5 (npu_link.md)
 make os-compare           # the comparison in this document, 1–2 hours
 npu_soc/os/run.py freertos-r5 "model kws_ds_cnn 5,loop dstcn_causal 1000 100"      # run a single system
 ```
@@ -279,8 +285,9 @@ The models come from `make npu-zoo npu-arch npu-public`. The ECG and hand models
 | Path | Contents |
 |---|---|
 | `npu_soc/os/app/` | The shared application and its build rules |
-| `npu_soc/os/linux/` | Kernel driver, `/dev/npu0` interface, kernel configuration, device tree, the Linux layer |
+| `npu_soc/os/linux/` | Kernel drivers for the NPU and the link, `/dev/npu0` interface, kernel configuration, device tree, the Linux layer |
 | `npu_soc/os/freertos/` | The FreeRTOS layer, startup code, memory layout |
+| `npu_soc/os/link/` | The link between Linux and the firmware on the R5 |
 | `npu_soc/os/qemu/` | For the simulation: NPU device, processor timing, cache checker, QEMU patch |
 | `npu_soc/os/run.py`, `compare.py` | Run one system; run the whole comparison and print the tables |
 

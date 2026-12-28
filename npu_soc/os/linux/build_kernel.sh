@@ -9,9 +9,9 @@ cmp -s "$O/fragment" "$O/fragment.done" || { make -s -C $K O="$O" KCONFIG_ALLCON
   while read -r l; do case $l in CONFIG_*=n) ! grep -q "^${l%=n}=" "$O/.config" ;; CONFIG_*) grep -qxF "$l" "$O/.config" ;; esac || echo "not in the kernel: $l"; done < "$O/fragment"; }
 make -s -j "${JOBS:-8}" -C $K O="$O" Image modules_prepare
 cp "$O/fragment" "$O/fragment.done"
-mkdir -p "$O/npu"; cp $D/npu_cop_drv.c $D/npu_cop_uapi.h $D/Kbuild "$O/npu/"
+mkdir -p "$O/npu"; cp $D/npu_cop_drv.c $D/npu_cop_uapi.h $D/r5_link_drv.c $D/Kbuild "$O/npu/"
 make -s -C "$O" M="$O/npu" KBUILD_MODPOST_WARN=1 W=1 modules
-cp "$O/arch/arm64/boot/Image" "$O/npu/npu_cop_drv.ko" "$O/.config" "$OUT/"
-cpp -nostdinc -undef -x assembler-with-cpp $D/zcu102_qemu.dts | dtc -q -I dts -O dtb -o "$OUT/zcu102_qemu.dtb" -
-cpp -nostdinc -undef -x assembler-with-cpp $D/npu_cop.dtso | dtc -q -@ -I dts -O dtb -o "$OUT/npu_cop.dtbo" -
+cp "$O/arch/arm64/boot/Image" "$O/npu/npu_cop_drv.ko" "$O/npu/r5_link_drv.ko" "$O/.config" "$OUT/"
+tree() { cpp -nostdinc -undef -x assembler-with-cpp "${@:3}" "$D/$1" | dtc -q -@ -I dts -O dtb -o "$OUT/$2" -; }
+tree zcu102_qemu.dts zcu102_qemu.dtb; tree zcu102_qemu.dts zcu102_qemu_r5.dtb -DWITH_R5; tree npu_cop.dtso npu_cop.dtbo; tree r5_link.dtso r5_link.dtbo
 ls -la "$OUT" | awk 'NR > 3 {print $5, $9}'

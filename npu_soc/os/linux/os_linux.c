@@ -104,26 +104,23 @@ uint64_t os_ns(void) {
   clock_gettime(CLOCK_MONOTONIC, &t);
   return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
 }
-struct periodic { uint32_t period, n; void (*job)(void *, uint32_t); void *arg; uint32_t *late; };
+struct periodic { uint32_t period; int (*job)(void *, uint32_t, uint32_t); void *arg; };
 static void *periodic(void *v) {
   const struct periodic *p = v;
   uint64_t next = os_ns() + 2000000;
   volatile char stack[32768];                          /* its pages must exist before it matters */
   for (size_t i = 0; i < sizeof stack; i += 1024) stack[i] = 0;
-  for (uint32_t k = 0; k < p->n; k++, next += p->period) {
+  for (uint32_t k = 0;; k++, next += p->period) {
     const struct timespec t = {(time_t)(next / 1000000000u), (long)(next % 1000000000u)};
     while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &t, NULL) == EINTR) { }
-    p->late[k] = (uint32_t)(os_ns() - next);
-    p->job(p->arg, k);
+    if (!p->job(p->arg, k, (uint32_t)(os_ns() - next))) return NULL;
   }
-  return NULL;
 }
-int os_periodic(uint32_t period_ns, uint32_t n, void (*job)(void *, uint32_t), void *arg, uint32_t *late) {
-  struct periodic p = {period_ns, n, job, arg, late};
+int os_periodic(uint32_t period_ns, int (*job)(void *, uint32_t, uint32_t), void *arg) {
+  struct periodic p = {period_ns, job, arg};
   const struct sched_param s = {.sched_priority = 80};
   pthread_attr_t a;
   pthread_t t;
-  memset(late, 0, n * sizeof *late);
   pthread_attr_init(&a), pthread_attr_setinheritsched(&a, PTHREAD_EXPLICIT_SCHED), pthread_attr_setschedpolicy(&a, SCHED_FIFO), pthread_attr_setschedparam(&a, &s);
   pthread_attr_setstacksize(&a, 262144);
   if (pthread_create(&t, &a, periodic, &p)) return -1;
@@ -230,8 +227,12 @@ int main(int argc, char **argv) {
     const int c = open("/dev/console", O_RDWR);
     if (c >= 0) dup2(c, 0), dup2(c, 1), dup2(c, 2);
     printf("boot: %u ms from the start of the kernel to the first program\n", (unsigned)(os_ns() / 1000000));
-    const int m = open("/npu_cop_drv.ko", O_RDONLY | O_CLOEXEC);
-    if (m >= 0 && syscall(SYS_finit_module, m, "", 0)) perror("npu_cop_drv.ko");
+    const char *const module[] = {"/npu_cop_drv.ko", "/r5_link_drv.ko"};              /* the second one if there is a firmware on the Cortex-R5 */
+    for (int i = 0; i < 2; i++) {
+      const int m = open(module[i], O_RDONLY | O_CLOEXEC);
+      if (m >= 0 && syscall(SYS_finit_module, m, "", 0)) perror(module[i]);
+      if (m >= 0) close(m);
+    }
   } else if (argc > 1) package = argv[1];
   if (getenv("NPU_CPU")) processors(setting("NPU_CPU", 0), 1);
   if (setting("NPU_RT", 0)) { const struct sched_param s = {.sched_priority = 50}; if (sched_setscheduler(0, SCHED_FIFO, &s)) perror("NPU_RT"); }

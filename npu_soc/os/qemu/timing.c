@@ -13,11 +13,14 @@
  * Not modelled: contention of processors and NPU for DRAM, branch prediction per branch (an average is in the branch cost), dependencies between
  * instructions. The report at the end counts what happened.
  *
- * It also checks what QEMU cannot show: QEMU has no caches, so firmware for the R5, whose data cache the NPU does not see, would work here without
- * any cache maintenance and fail on the board. The rules for each line of the R5's DRAM, whatever its cache holds at the moment:
- *   - the NPU must not read or write a line that the processor has changed and not cleaned since;
- *   - the processor must not use a line that the NPU has written and that has not been invalidated since (it may have been fetched speculatively);
- *   - a line that the processor has changed must not be invalidated without cleaning it.
+ * It also checks what QEMU cannot show: QEMU has no caches, so firmware for the R5, whose data cache neither the NPU nor the A53 sees, would work here
+ * without any cache maintenance and fail on the board. The rules for each line of the R5's DRAM, whatever its cache holds at the moment:
+ *   - the NPU and the A53 must not read or write a line that the R5 has changed in its cache and not cleaned since;
+ *   - the R5 must not use a line through its cache that the NPU or the A53 has written and that has not been invalidated since (it may have been fetched
+ *     speculatively);
+ *   - a line that the R5 has changed must not be invalidated without cleaning it;
+ *   - the A53 must not use the R5's DRAM through its own cache.
+ * What is cached and what is not comes from the page tables and from the R5's memory protection unit.
  */
 #include <glib.h>
 #include <inttypes.h>
@@ -38,7 +41,7 @@ typedef struct Kind {
     uint32_t dram, seq;             /* a cache line from DRAM: anywhere; the next one of a stream; ns */
     uint32_t l2;                    /* a line from the L2 cache, ns */
     uint32_t walk;                  /* TLB miss, ns */
-    uint32_t nc_load, nc_store;     /* uncached DRAM, ns */
+    uint32_t nc_load, nc_store;     /* uncached DRAM, ns: up to 32 bytes; a store does not wait for its answer (it takes as long as a load), a barrier after it does */
     uint32_t pl, gic, dev;          /* registers: programmable logic, interrupt controller, other; loads, ns */
     uint32_t post;                  /* stores to registers do not wait for the answer: percent of a load */
     uint32_t irq;                   /* from the interrupt to the first instruction of its handler, ns */
@@ -53,7 +56,6 @@ static uint32_t scale = 100;            /* percent, all instruction costs */
 static uint32_t base[2];                /* ps that QEMU adds for each instruction; the rest comes as a stall */
 static uint32_t ps_cost[2][CLASSES];
 static uint64_t tcm_end = 0x40000;      /* R5 */
-static uint64_t nc_from = 1, nc_to;     /* R5: DRAM its MPU maps as not cacheable */
 
 /* ---------------------------------------------------------------- caches */
 typedef struct Cache {
@@ -65,6 +67,9 @@ typedef struct Core {
     Cache i, d, tlb, pages;             /* pages: a shortcut to the TLB, 4 KB each */
     uint64_t last_i, last_d;            /* shortcuts */
     uint64_t stream[4];                 /* next line of a stream */
+    uint64_t burst, burst_block;        /* uncached: the next address of a burst, and the instruction in this execution of its block */
+    const void *burst_insn;
+    uint64_t posted;                    /* the last uncached store is done then */
     unsigned victim;
     uint64_t insns, blocks, loads, stores, i_miss, d_miss, l2_miss, seq, tlb_miss, nc, io, irqs, stall, by_class[CLASSES];
 } Core;
@@ -122,12 +127,13 @@ static void drop(Cache *c, uint64_t set, uint64_t phys)
 }
 
 /* ---------------------------------------------------------------- the R5's cache and the NPU */
-enum { CHANGED = 1, NPU_WROTE = 2 };                                    /* flags of a line; above them the number of the flush after which they were set */
+enum { CHANGED = 1, OTHER_WROTE = 2 };                                  /* flags of a line; above them the number of the flush after which they were set */
 static const uint64_t r5_dram = 0x60000000, r5_dram_end = 0x80000000;
 static uint32_t *lines;                                                 /* one for each 32 bytes */
 static uint32_t flushes = 1, valid_from = 1;                            /* a flush of the whole cache clears all flags that were set before it began */
 static uint32_t flushed[32], n_flushed;                                 /* sets and ways of the one that is going on */
-static uint64_t cleaned, dropped, wrong[4];
+static uint64_t cleaned, dropped, wrong[5];
+static uint8_t r5_cached[512];                                          /* for each megabyte: 1 yes, 2 no, 0 not known yet */
 static struct qemu_plugin_register *r5_reg[16];
 
 static uint32_t *line_flags(uint64_t a)
@@ -147,8 +153,9 @@ static void set_flag(uint32_t *f, uint32_t flag)
 
 static void violation(int rule, uint64_t a)
 {
-    static const char *const what[4] = { "the NPU reads a line that the processor has changed and not cleaned", "the NPU writes a line that the processor has changed and not cleaned",
-                                         "the processor uses a line that the NPU has written, without invalidating it", "a changed line is invalidated without cleaning it" };
+    static const char *const what[5] = { "the NPU or the A53 reads a line that the R5 has changed and not cleaned", "the NPU or the A53 writes a line that the R5 has changed and not cleaned",
+                                         "the R5 uses a line that the NPU or the A53 has written, without invalidating it", "a changed line is invalidated without cleaning it",
+                                         "the A53 uses memory of the R5 through its cache" };
 
     if (wrong[rule]++ < 5) {
         g_autofree char *s = g_strdup_printf("cache: %s: %08" PRIx64 "\n", what[rule], a);
@@ -157,21 +164,29 @@ static void violation(int rule, uint64_t a)
     }
 }
 
+/* The NPU or the A53 reads or writes a line of the R5's DRAM. */
+static void other(uint64_t a, bool write)
+{
+    uint32_t *f;
+
+    if (!lines || a < r5_dram || a >= r5_dram_end) {
+        return;
+    }
+    f = line_flags(a);
+    if (*f & CHANGED) {
+        violation(write, a);
+        *f &= ~CHANGED;
+    }
+    if (write) {
+        set_flag(f, OTHER_WROTE);
+    }
+}
+
 /* The NPU has read or written DRAM. The A53's caches have lost lines that were written, by coherency hardware; the R5's by the driver's maintenance. */
 static void dma(uint64_t address, uint32_t bytes, bool write)
 {
     for (uint64_t a = address & ~31ull; a < address + bytes; a += 32) {
-        if (lines && a >= r5_dram && a < r5_dram_end) {
-            uint32_t *f = line_flags(a);
-
-            if (*f & CHANGED) {
-                violation(write, a);
-                *f &= ~CHANGED;
-            }
-            if (write) {
-                set_flag(f, NPU_WROTE);
-            }
-        }
+        other(a, write);
         for (int i = 0; write && i < FIRST_R5; i++) {
             Cache *d = &core[i].d;
             const uint64_t line = a >> d->line;
@@ -196,6 +211,47 @@ static void stall(Core *c, uint32_t ps)
 {
     c->stall += ps;
     qemu_plugin_time_stall(ps);
+}
+
+static uint64_t now(const Core *c, bool r5)                             /* without the time it slept */
+{
+    return c->insns * base[r5] + c->stall;
+}
+
+/* A device, or memory that is not cached: ARM's format of attributes, MAIR_EL1 */
+static bool uncached(const struct qemu_plugin_hwaddr *h)
+{
+    return !(qemu_plugin_hwaddr_arm_attrs(h) >> 4 & 0xb);
+}
+
+static void uncached_access(Core *c, bool r5, uint64_t a, uint32_t bytes, bool store, const void *insn)
+{
+    const bool same = a == c->burst && a & 31 && insn == c->burst_insn && c->blocks == c->burst_block;
+
+    c->burst = a + bytes, c->burst_insn = insn, c->burst_block = c->blocks;
+    if (!same) {
+        c->nc++;
+        stall(c, (store ? kind[r5].nc_store : kind[r5].nc_load) * 1000);
+        if (store) {
+            c->posted = now(c, r5) + kind[r5].nc_load * 1000;
+        }
+    }
+}
+
+static void barrier_cb(unsigned int cpu, void *udata)
+{
+    Core *c = &core[cpu];
+    const uint64_t t = now(c, cpu >= FIRST_R5);
+
+    if (c->posted > t) {
+        stall(c, (uint32_t)(c->posted - t));
+    }
+}
+
+/* The R5 changes its memory protection unit or switches it on. */
+static void mpu_cb(unsigned int cpu, void *udata)
+{
+    memset(r5_cached, 0, sizeof r5_cached);
 }
 
 /* A line from DRAM; the A53 fetches streams ahead. */
@@ -298,16 +354,26 @@ static void access_cb(unsigned int cpu, qemu_plugin_meminfo_t info, uint64_t vad
     const bool r5 = cpu >= FIRST_R5, store = qemu_plugin_mem_is_store(info);
     const Kind *k = &kind[r5];
     const uint64_t line = vaddr >> c->d.line;
+    const uint32_t bytes = 1u << qemu_plugin_mem_size_shift(info);
     const struct qemu_plugin_hwaddr *h;
     uint64_t phys;
 
     store ? c->stores++ : c->loads++;
     if (r5 && vaddr >= r5_dram && vaddr < r5_dram_end) {
+        uint8_t *cached = &r5_cached[(vaddr - r5_dram) >> 20];
         uint32_t *f = line_flags(vaddr);
 
-        if (*f & NPU_WROTE) {
+        if (!*cached) {
+            h = qemu_plugin_get_hwaddr(info, vaddr);
+            *cached = h && uncached(h) ? 2 : 1;
+        }
+        if (*cached == 2) {
+            uncached_access(c, true, vaddr, bytes, store, udata);
+            return;
+        }
+        if (*f & OTHER_WROTE) {
             violation(2, vaddr);
-            *f &= ~NPU_WROTE;
+            *f &= ~OTHER_WROTE;
         }
         if (store && !(*f & CHANGED)) {
             set_flag(f, CHANGED);
@@ -345,10 +411,15 @@ static void access_cb(unsigned int cpu, qemu_plugin_meminfo_t info, uint64_t vad
         stall(c, register_ns(k, phys) * (store ? k->post * 10 : 1000));
         return;
     }
-    if (r5 ? phys >= nc_from && phys < nc_to : (qemu_plugin_hwaddr_arm_attrs(h) & 0xf0) == 0x40 || !qemu_plugin_hwaddr_arm_attrs(h)) {      /* not cacheable */
-        c->nc++;
-        stall(c, (store ? k->nc_store : k->nc_load) * 1000);
+    if (uncached(h)) {
+        if (!r5) {
+            other(phys, store);
+        }
+        uncached_access(c, r5, vaddr, bytes, store, udata);
         return;
+    }
+    if (!r5 && lines && phys >= r5_dram && phys < r5_dram_end) {
+        violation(4, phys);
     }
     c->d_miss++;
     lookup(&c->d, line, phys >> c->d.line);
@@ -547,11 +618,18 @@ static void translate_cb(struct qemu_plugin_tb *tb, void *userdata)
             b.n[j][k[j]]++;
             b.ps[j] += ps_cost[j][k[j]] - base[j];
         }
-        qemu_plugin_register_vcpu_mem_cb(insn, access_cb, QEMU_PLUGIN_CB_NO_REGS, QEMU_PLUGIN_MEM_RW, NULL);
-        if (lines && k[1] == CACHEOP && size == 4) {
+        qemu_plugin_register_vcpu_mem_cb(insn, access_cb, QEMU_PLUGIN_CB_NO_REGS, QEMU_PLUGIN_MEM_RW, (void *)(uintptr_t)qemu_plugin_insn_vaddr(insn));
+        if (k[0] == BARRIER || k[1] == BARRIER) {
+            qemu_plugin_register_vcpu_insn_exec_cb(insn, barrier_cb, QEMU_PLUGIN_CB_NO_REGS, NULL);
+        }
+        if (lines && (k[1] == CACHEOP || k[1] == SYS) && size == 4) {
             const uint32_t y = (x & 0xe000) == 0xe000 && (x & 0x1800) ? x << 16 | x >> 16 : x;      /* MCR: the lower half is the same in ARM and Thumb */
 
-            qemu_plugin_register_vcpu_insn_exec_cb(insn, cache_op, QEMU_PLUGIN_CB_R_REGS, (void *)(uintptr_t)((y & 15) << 8 | (y >> 5 & 7) << 4 | (y >> 12 & 15)));
+            if (k[1] == CACHEOP) {
+                qemu_plugin_register_vcpu_insn_exec_cb(insn, cache_op, QEMU_PLUGIN_CB_R_REGS, (void *)(uintptr_t)((y & 15) << 8 | (y >> 5 & 7) << 4 | (y >> 12 & 15)));
+            } else if ((y & 0x0f100f10) == 0x0e000f10 && ((y >> 16 & 15) == 1 || (y >> 16 & 15) == 6)) {        /* system control, MPU regions */
+                qemu_plugin_register_vcpu_insn_exec_cb(insn, mpu_cb, QEMU_PLUGIN_CB_NO_REGS, NULL);
+            }
         }
     }
     kept = g_hash_table_lookup(blocks, &b);
@@ -612,7 +690,7 @@ static void report(void *p)
     }
     if (lines) {
         g_string_append_printf(s, "cache: %" PRIu64 " violations; %" PRIu64 " changed lines cleaned, %" PRIu64 " invalidated, %u flushes of the whole cache\n",
-                               wrong[0] + wrong[1] + wrong[2] + wrong[3], cleaned, dropped, valid_from - 1);
+                               wrong[0] + wrong[1] + wrong[2] + wrong[3] + wrong[4], cleaned, dropped, valid_from - 1);
     }
     qemu_plugin_outs(s->str);
 }
@@ -652,11 +730,7 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_
     for (int i = 0; i < argc; i++) {
         g_auto(GStrv) t = g_strsplit(argv[i], "=", 2);
 
-        if (t[1] && !strcmp(t[0], "nc_from")) {
-            nc_from = g_ascii_strtoull(t[1], NULL, 0);
-        } else if (t[1] && !strcmp(t[0], "nc_to")) {
-            nc_to = g_ascii_strtoull(t[1], NULL, 0);
-        } else if (t[1] && !strcmp(t[0], "tcm")) {
+        if (t[1] && !strcmp(t[0], "tcm")) {
             tcm_end = g_ascii_strtoull(t[1], NULL, 0);
         } else if (!t[1] || !option(t[0], (uint32_t)g_ascii_strtoull(t[1], NULL, 0))) {
             fprintf(stderr, "timing: unknown option %s\n", argv[i]);

@@ -9,7 +9,7 @@ XPACK := $(ROOT)/toolchain
 ifeq ($(TARGET),linux)
 CROSS ?=
 CPU   := -mcpu=cortex-a53
-OS_C  := $(S)/os/linux/os_linux.c
+OS_C  := $(S)/os/linux/os_linux.c $(S)/os/app/link_linux.cc $(S)/os/link/link_linux.c
 LDS   := $(S)/os/linux/npu_dma.ld
 LINK   = -static -Wl,-T,$(LDS) -pthread
 else
@@ -21,6 +21,7 @@ endif
 ifeq ($(TARGET),a53)
 CROSS := $(XPACK)/xpack-aarch64-none-elf-gcc-14.2.1-1.1/bin/aarch64-none-elf-
 CPU   := -mcpu=cortex-a53
+TDEF  := -DNO_LINK
 OS_C  += $(F)/portable/GCC/ARM_AARCH64/port.c $(F)/portable/GCC/ARM_AARCH64/portASM.S
 INC   := -I$(F)/include -I$(F)/portable/GCC/ARM_AARCH64 -I$(S)/os/freertos
 endif
@@ -28,10 +29,10 @@ ifeq ($(TARGET),r5)
 CROSS := $(XPACK)/xpack-arm-none-eabi-gcc-14.2.1-1.1/bin/arm-none-eabi-
 CPU   := -mcpu=cortex-r5 -mthumb -mfpu=vfpv3-d16 -mfloat-abi=hard
 TDEF  := -DCOP_NOT_COHERENT
-OS_C  += $(F)/portable/GCC/ARM_CR5/port.c $(F)/portable/GCC/ARM_CR5/portASM.S
+OS_C  += $(S)/os/app/link_r5.cc $(F)/portable/GCC/ARM_CR5/port.c $(F)/portable/GCC/ARM_CR5/portASM.S
 INC   := -I$(F)/include -I$(F)/portable/GCC/ARM_CR5 -I$(S)/os/freertos
 endif
-FLAGS := $(CPU) -O2 -g1 -ffunction-sections -fdata-sections -DNDEBUG -DUSE_NPU=1 -DNPU_DMA_SECTION $(TFLM_DEF) $(TDEF) $(XDEFS) -I$(S)/sw -I$(S)/os/linux -I$(S)/os/app $(INC)
+FLAGS := $(CPU) -O2 -g1 -ffunction-sections -fdata-sections -DNDEBUG -DUSE_NPU=1 -DNPU_DMA_SECTION $(TFLM_DEF) $(TDEF) $(XDEFS) -I$(S)/sw -I$(S)/os/linux -I$(S)/os/app -I$(S)/os/link $(INC)
 CXXF  := -std=c++17 -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit $(TFLM_INC) -w
 APP   := $(S)/os/app/app.cc $(addprefix $(S)/sw/,npu_kernels.cc npu_kernels_tensor.cc npu_kernels_copy.cc npu_kernels_misc.cc npu_kernels_detect.cc npu_arena.cc npu_cop.c stream.c) $(OS_C)
 OBJ   := $(patsubst $(ROOT)/%,$(O)/%.o,$(APP))

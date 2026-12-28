@@ -25,7 +25,7 @@ FPGA_OUT  := $(ROOT)/build/fpga/zcu104
         npu-deps npu-model npu-test npu-soc npu-fw npu-sim npu-estimate npu-quartus npu-program npu-run \
         npu-zoo npu-arch npu-arch-models npu-public npu-soc-sim-sdram npu-llm npu-survey npu-soc-sdram npu-quartus-llm \
         npu-cop-test npu-cop-sizes npu-cop-check npu-cop-netlist npu-cop-shared npu-cop-models npu-apps npu-two npu-stream npu-cop-estimate npu-utilization \
-        os-deps os-build os-test os-compare
+        os-deps os-build os-test os-link os-compare
 
 help:
 	@echo "Setup      deps              third-party repos @ pinned commits, patches, venvs, toolchain, docker, nv_small RTL"
@@ -73,9 +73,10 @@ help:
 	@echo "           npu-two           vision and 1 kHz control on two coprocessors that share one DRAM (docs/npu_applications.md, ~4 min)"
 	@echo "           npu-cop-estimate  its ZCU102 / ZCU104 resources with Yosys, and its longest paths"
 	@echo "           npu-utilization   share of the MAC array in use, causes, larger arrays, zeros in the models (docs/npu_utilization.md)"
-	@echo "           os-deps           for the next three, after npu-deps: Linux, FreeRTOS, QEMU, compilers (docs/npu_firmware.md, 0.7 GB)"
+	@echo "           os-deps           for the next four, after npu-deps: Linux, FreeRTOS, QEMU, compilers (docs/npu_firmware.md, 0.7 GB)"
 	@echo "           os-build          the coprocessor's driver and one application for Linux and FreeRTOS, and a ZCU102 to run them on: QEMU with the NPU's RTL (needs Docker)"
 	@echo "           os-test           models, 1 kHz loop, errors on every system and on Linux + FreeRTOS together (~1 min)"
+	@echo "           os-link           the link between Linux and the Cortex-R5 (docs/npu_link.md): its rules, failures of either side, its speed (~10 min)"
 	@echo "           os-compare        Linux and FreeRTOS side by side: 16 models, two NPU sizes, 1 kHz with and without load (1 - 2 hours)"
 	@echo "           npu-estimate      Cyclone V + UltraScale+ resources with Yosys (~1 min)"
 	@echo "           npu-quartus       Quartus project for 5CEFA9F23I7N; compiles it when quartus_sh is installed"
@@ -346,6 +347,10 @@ os-build:
 	@npu_soc/os/build_linux.sh
 os-test:
 	@npu_soc/os/compare.py test
+os-link:
+	@npu_soc/os/link/test.sh
+	@npu_soc/os/compare.py linktest
+	@npu_soc/os/compare.py link
 os-compare:
 	npu_soc/os/compare.py models
 	npu_soc/os/compare.py models --npu 4x16x16

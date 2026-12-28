@@ -11,10 +11,11 @@ enum { UART = 0xff010000 };                             /* UART1: UART0 is the c
 #define GICD configINTERRUPT_CONTROLLER_BASE_ADDRESS
 #define GICC (GICD + configINTERRUPT_CONTROLLER_CPU_INTERFACE_OFFSET)
 enum { TTC0 = 0xff110000, TTC1 = 0xff120000, TTC_MHZ = 100 };                   /* LPD_LSBUS_CLK */
-enum { TTC_CLOCK = 0x00, TTC_CONTROL = 0x0c, TTC_INTERVAL = 0x24, TTC_ISR = 0x54, TTC_IER = 0x60 };
+enum { TTC_CLOCK = 0x00, TTC_CONTROL = 0x0c, TTC_COUNTER = 0x18, TTC_INTERVAL = 0x24, TTC_ISR = 0x54, TTC_IER = 0x60 };
+enum { IOU_SCNTR = 0xff250000, IPI_RPU0 = 0xff310000, IPI_PL0 = 1 << 24 };      /* UG1087: channel 7 of the inter-processor interrupts goes to Linux */
 
 /* ---------------------------------------------------------------- timers: an interrupt every period. The counters have 32 bits, 16 are enough here. */
-static void ttc_start(uintptr_t t, uint32_t period_ns) {
+static uint32_t ttc_start(uintptr_t t, uint32_t period_ns) {                    /* returns log2(clocks per count) */
   uint32_t counts = period_ns / 1000 * TTC_MHZ + period_ns % 1000 * TTC_MHZ / 1000, prescale = 0;
   while (counts > 65536) counts /= 2, prescale++;
   wr(t + TTC_CONTROL, 0x21);                            /* stop */
@@ -23,11 +24,14 @@ static void ttc_start(uintptr_t t, uint32_t period_ns) {
   (void)rd(t + TTC_ISR);
   wr(t + TTC_IER, 1);
   wr(t + TTC_CONTROL, 0x32);                            /* interval mode, from 0 */
+  return prescale;
 }
 void bsp_tick_start(void) { ttc_start(TTC0, 1000000000u / configTICK_RATE_HZ), bsp_irq_enable(IRQ_TICK, configUNIQUE_INTERRUPT_PRIORITIES - 2); }
 void bsp_tick_clear(void) { (void)rd(TTC0 + TTC_ISR), (void)bsp_ns(); }         /* bsp_ns: the cycle counter must not wrap unnoticed */
-void bsp_period_start(uint32_t period_ns) { bsp_irq_enable(IRQ_PERIOD, configMAX_API_CALL_INTERRUPT_PRIORITY), ttc_start(TTC1, period_ns); }
+static uint32_t period_scale;
+void bsp_period_start(uint32_t period_ns) { bsp_irq_enable(IRQ_PERIOD, configMAX_API_CALL_INTERRUPT_PRIORITY), period_scale = ttc_start(TTC1, period_ns); }
 void bsp_period_clear(void) { (void)rd(TTC1 + TTC_ISR); }
+uint32_t bsp_period_age(void) { return (rd(TTC1 + TTC_COUNTER) << period_scale) * (1000 / TTC_MHZ); }
 void bsp_period_stop(void) { wr(TTC1 + TTC_CONTROL, 0x21), bsp_period_clear(); }
 
 /* ---------------------------------------------------------------- time */
@@ -61,6 +65,13 @@ static void time_start(void) {                          /* the cycle counter's r
   scale = (uint32_t)((1000ull << 24) / mhz), last = count();
 }
 #endif
+
+uint64_t bsp_counter(void) {
+  uint32_t high = rd(IOU_SCNTR + 4), low, before;
+  do before = high, low = rd(IOU_SCNTR), high = rd(IOU_SCNTR + 4); while (high != before);
+  return (uint64_t)high << 32 | low;
+}
+void bsp_ring_linux(void) { bsp_barrier(), wr(IPI_RPU0, IPI_PL0); }
 
 /* ---------------------------------------------------------------- interrupt controller, console */
 void bsp_irq_enable(uint32_t id, uint32_t priority) {

@@ -130,6 +130,8 @@ size_t os_npu_memory_mark(size_t back_to) {
 
 /* ---------------------------------------------------------------- interrupts */
 static TaskHandle_t periodic_task;
+static uint32_t periods;                                /* interrupts since the timer was started */
+static uint64_t period_at;                              /* the time of the last one */
 void FreeRTOS_Tick_Handler(void);
 void vApplicationIRQHandler(uint32_t iar) {             /* compiled without floating-point registers, which the port does not save here */
   const uint32_t id = iar & 0x3ff;
@@ -139,6 +141,8 @@ void vApplicationIRQHandler(uint32_t iar) {             /* compiled without floa
     vTaskNotifyGiveIndexedFromISR(npu.waiting, NPU, &woken);
   } else if (id == IRQ_PERIOD) {
     bsp_period_clear();
+    const uint32_t age = bsp_period_age();
+    period_at = bsp_ns() - age, periods++;
     vTaskNotifyGiveIndexedFromISR(periodic_task, PERIODIC, &woken);
   } else if (id == IRQ_TICK) {
     FreeRTOS_Tick_Handler();
@@ -155,24 +159,23 @@ void vApplicationStackOverflowHook(TaskHandle_t t, char *name) { (void)t, bsp_pr
 
 /* ---------------------------------------------------------------- tasks */
 uint64_t os_ns(void) { return bsp_ns(); }
-static struct { uint32_t period, n; void (*job)(void *, uint32_t); void *arg; uint32_t *late; TaskHandle_t caller; } per;
+static struct { uint32_t period; int (*job)(void *, uint32_t, uint32_t); void *arg; TaskHandle_t caller; } per;
 static void periodic(void *unused) {
-  uint64_t next;
-  taskENTER_CRITICAL();
-  bsp_period_start(per.period), next = bsp_ns();
-  taskEXIT_CRITICAL();
-  for (uint32_t k = 0; k < per.n; k++) {
+  uint32_t late, k = 0;
+  periods = 0, bsp_period_start(per.period);
+  do {
     ulTaskNotifyTakeIndexed(PERIODIC, pdFALSE, portMAX_DELAY);
-    next += per.period, per.late[k] = (uint32_t)(bsp_ns() - next);
-    per.job(per.arg, k);
-  }
+    taskENTER_CRITICAL();                               /* bsp_ns() and the timer are two clocks: counting periods in the other one would drift */
+    late = (uint32_t)(bsp_ns() - period_at) + (periods - 1 - k) * per.period;
+    taskEXIT_CRITICAL();
+  } while (per.job(per.arg, k++, late));
   bsp_period_stop();
   xTaskNotifyGiveIndexed(per.caller, PERIODIC);
   vTaskSuspend(NULL);
   (void)unused;
 }
-int os_periodic(uint32_t period_ns, uint32_t n, void (*job)(void *, uint32_t), void *arg, uint32_t *late) {
-  per.period = period_ns, per.n = n, per.job = job, per.arg = arg, per.late = late, per.caller = xTaskGetCurrentTaskHandle();
+int os_periodic(uint32_t period_ns, int (*job)(void *, uint32_t, uint32_t), void *arg) {
+  per.period = period_ns, per.job = job, per.arg = arg, per.caller = xTaskGetCurrentTaskHandle();
   periodic_task = xTaskCreateStatic(periodic, "periodic", sizeof periodic_stack / sizeof *periodic_stack, NULL, P_PERIODIC, periodic_stack, &periodic_tcb);
   ulTaskNotifyTakeIndexed(PERIODIC, pdTRUE, portMAX_DELAY);
   vTaskDelete(periodic_task);

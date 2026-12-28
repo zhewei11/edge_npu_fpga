@@ -11,7 +11,7 @@ The NPU, its driver, the integration logic and the applications were written for
 | Design | Written for this project | Projects used |
 |---|---|---|
 | **Standalone NPU `npu_cop`** (main line, ZCU102 or larger) | NPU RTL, driver, operators, tests (`npu_soc/rtl/cop`, `npu_soc/sw`, `npu_soc/sim`) | TFLite Micro, FlatBuffers |
-| Linux and RTOS firmware for `npu_cop` | Linux kernel driver, the hardware layer for FreeRTOS, the shared application, the device and timing models for the simulation (`npu_soc/os`) | Linux, FreeRTOS, QEMU, xPack GCC |
+| Linux and RTOS firmware for `npu_cop` | Linux kernel drivers, the hardware layer for FreeRTOS, the link between the two, the shared application, the device and timing models for the simulation (`npu_soc/os`) | Linux, FreeRTOS, QEMU, xPack GCC |
 | **LiteX SoC** (Cyclone V 5CEFA9F23I7N) | NPU RTL, driver, firmware, SoC configuration (`npu_soc/`) | LiteX, LiteDRAM, LiteX-Boards, Migen, VexRiscv, TFLite Micro, FlatBuffers |
 | **X-HEEP + NVDLA** (ZCU104) | The bridge logic between the two, tensor memory, bare-metal firmware layer, face detection program, model conversion (`hw/`, `sw/`, `tools/`) | X-HEEP (with cv32e40p and other IP), NVDLA hardware and software, MTCNN |
 
@@ -106,7 +106,7 @@ The Docker images `ubuntu:20.04` (NVDLA's tools run only on x86-64 Linux) and `d
 | `models/mtcnn/src/test1.jpg` | [Women workers employed as wipers in the roundhouse having lunch in their rest room](https://commons.wikimedia.org/wiki/File:Roundhouse_wipers.jpg), photo by Jack Delano, April 1943; Library of Congress LC-DIG-fsac-1a34808 | Public domain | Cropped to the right half, 640×480 |
 | `models/mtcnn/src/test2.jpg` | [Annette del Sur publicizing salvage campaign in yard of Douglas Aircraft Company](https://commons.wikimedia.org/wiki/File:Annette_del_Sur_publicizing_salvage_campaign_1a35347v.jpg), photo by Alfred T. Palmer, October 1942; Library of Congress LC-DIG-fsac-1a35347 | Public domain | Cropped and scaled down to 640×480 |
 
-**Files written for this project that are not under Apache-2.0:** `npu_cop_dev.c`, `icount-model.c` and `timing.c` in `npu_soc/os/qemu/` are compiled into QEMU or loaded by it, and are under GPL-2.0-or-later. In `npu_soc/os/linux/`, the kernel driver, the interface header and the device tree are under GPL-2.0-only or Apache-2.0, at your choice (the header also has the Linux-syscall-note), and the kernel configuration is under GPL-2.0-only. The first line of each file states its license.
+**Files written for this project that are not under Apache-2.0:** `npu_cop_dev.c`, `icount-model.c` and `timing.c` in `npu_soc/os/qemu/` are compiled into QEMU or loaded by it, and are under GPL-2.0-or-later. In `npu_soc/os/linux/`, the kernel drivers, the interface header and the device tree are under GPL-2.0-only or Apache-2.0, at your choice (the header also has the Linux-syscall-note), and the kernel configuration is under GPL-2.0-only. The first line of each file states its license.
 
 **Use the compiled QEMU only for local testing and do not distribute it:** it loads the Apache-2.0 model of the NPU, while QEMU as a whole is under GPL-2.0, and the two licenses are not compatible.
 
@@ -114,7 +114,7 @@ The full license texts are in `LICENSE`, `licenses/`, `tools/model/caffe_pb/LICE
 
 The two photos were taken by photographers of the US federal government as part of their official duties. They are in the public domain in the United States, and the Library of Congress states that there are no known restrictions on their use. They show real people, so please use them only as test data, not to endorse or advertise a product.
 
-**All other files were written for this project.** On 2026-12-25, the 155 code files of this repository were compared line by line with 12,088 source files of the projects above. Apart from the files in the table, only interface names, `#include` lines and common statements are the same, and the NPU's RTL (`npu_soc/rtl/`) contains no upstream code. On 2026-12-27, the 30 files in `npu_soc/os/` were compared in the same way with 7,483 source files from TFLite Micro and the relevant directories of QEMU, FreeRTOS and Linux. Apart from `qemu.patch`, only configuration names, device tree properties and common declarations are the same.
+**All other files were written for this project.** On 2026-12-25, the 155 code files of this repository were compared line by line with 12,088 source files of the projects above. Apart from the files in the table, only interface names, `#include` lines and common statements are the same, and the NPU's RTL (`npu_soc/rtl/`) contains no upstream code. On 2026-12-27, the 43 files in `npu_soc/os/` were compared in the same way with 7,625 source files from TFLite Micro and the relevant directories of QEMU, FreeRTOS and Linux. Apart from `qemu.patch`, only configuration names, device tree properties and common declarations are the same.
 
 ## 8. Projects that were evaluated but not used
 

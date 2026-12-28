@@ -2,7 +2,9 @@ Changes to QEMU 11.1.4 for npu_soc/os, applied by build_qemu.sh. Every file keep
 LGPL-2.1-or-later, accel/tcg/tcg-accel-ops-rr.c and tcg-accel-ops-icount.c MIT.
 - accel/tcg, include/exec/icount.h: hooks for icount-model.c, a time of its own for each processor
 - plugins, include/plugins, include/qemu/plugin-memory.h: plugins can lengthen an instruction, see what a device reads and writes, and get the attributes of a page
-- hw/arm: the ZCU102 gets npu0=, npu1= (hw/misc/npu_cop_dev.c) and rpu=on; each Cortex-R5 gets its own tightly coupled memory
+- target/arm/ptw.c: the same attributes for the memory protection unit of the Cortex-R5
+- hw/arm: the ZCU102 gets npu0=, npu1= (hw/misc/npu_cop_dev.c) and rpu=on; each Cortex-R5 gets its own tightly coupled memory; with Cortex-R5s there are two
+  channels of the inter-processor interrupts and the system counter as the Cortex-R5 reads it
 - hw/timer/cadence_ttc.c: the clock of the ZCU102; it also works when another processor's time is behind
 --- a/accel/tcg/cputlb.c
 +++ b/accel/tcg/cputlb.c
@@ -251,7 +253,15 @@ LGPL-2.1-or-later, accel/tcg/tcg-accel-ops-rr.c and tcg-accel-ops-icount.c MIT.
  static bool has_control;
 --- a/hw/arm/xlnx-zcu102.c
 +++ b/hw/arm/xlnx-zcu102.c
-@@ -34,8 +34,10 @@
+@@ -23,6 +23,7 @@
+ #include "hw/core/boards.h"
+ #include "qemu/error-report.h"
+ #include "qemu/log.h"
++#include "qemu/timer.h"
+ #include "system/device_tree.h"
+ #include "qom/object.h"
+ #include "net/can_emu.h"
+@@ -34,8 +35,10 @@
  
      bool secure;
      bool virt;
@@ -262,12 +272,10 @@ LGPL-2.1-or-later, accel/tcg/tcg-accel-ops-rr.c and tcg-accel-ops-icount.c MIT.
  
      struct arm_boot_info binfo;
  };
-@@ -70,6 +72,60 @@
-     XlnxZCU102 *s = ZCU102_MACHINE(obj);
- 
+@@ -72,6 +75,109 @@
      s->virt = value;
-+}
-+
+ }
+ 
 +static char *zcu102_get_npu0(Object *obj, Error **errp)
 +{
 +    return g_strdup(ZCU102_MACHINE(obj)->npu[0]);
@@ -320,19 +328,73 @@ LGPL-2.1-or-later, accel/tcg/tcg-accel-ops-rr.c and tcg-accel-ops-icount.c MIT.
 +                           rpu ? qdev_get_gpio_in(DEVICE(&s->soc.splitter[spi]), 0)
 +                               : qdev_get_gpio_in(DEVICE(&s->soc.gic), spi));
 +    }
- }
- 
++}
++
++/* The system counter as the Cortex-R5 reads it (IOU_SCNTR, 100 MHz): the same time as CNTVCT_EL0 of the Cortex-A53. */
++static uint64_t zcu102_counter_read(void *opaque, hwaddr offset, unsigned size)
++{
++    uint64_t count = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 10;
++
++    return offset ? count >> 32 : (uint32_t)count;
++}
++
++static void zcu102_counter_write(void *opaque, hwaddr offset, uint64_t value, unsigned size)
++{
++}
++
++static const MemoryRegionOps zcu102_counter_ops = {
++    .read = zcu102_counter_read,
++    .write = zcu102_counter_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = { .min_access_size = 4, .max_access_size = 4 },
++};
++
++/* Between Linux and the firmware of the first Cortex-R5: two channels of the inter-processor interrupts, and the counter. */
++static void zcu102_create_ipi(XlnxZCU102 *s)
++{
++    static const struct {
++        const char *name;
++        hwaddr base;
++        int bit, spi;
++    } channel[] = { { "RPU_0", 0xff310000, 8, 33 }, { "PL_0", 0xff340000, 24, 29 } };
++    MemoryRegion *counter = g_new(MemoryRegion, 1);
++    DeviceState *ipi[ARRAY_SIZE(channel)];
++    int i, j;
++
++    for (i = 0; i < ARRAY_SIZE(channel); i++) {
++        ipi[i] = qdev_new(TYPE_XLNX_ZYNQMP_IPI);
++        sysbus_realize_and_unref(SYS_BUS_DEVICE(ipi[i]), &error_fatal);
++        sysbus_mmio_map(SYS_BUS_DEVICE(ipi[i]), 0, channel[i].base);
++        sysbus_connect_irq(SYS_BUS_DEVICE(ipi[i]), 0, qdev_get_gpio_in(DEVICE(&s->soc.splitter[channel[i].spi]), 0));
++    }
++    for (i = 0; i < ARRAY_SIZE(channel); i++) {
++        for (j = 0; j < ARRAY_SIZE(channel); j++) {     /* channel i interrupts j, and sees whether j has taken note of it */
++            g_autofree char *obs = g_strdup_printf("OBS_%s", channel[i].name);
++
++            qdev_connect_gpio_out_named(ipi[i], channel[j].name, 0, qdev_get_gpio_in_named(ipi[j], "IPI_INPUTS", channel[i].bit));
++            qdev_connect_gpio_out_named(ipi[j], obs, 0, qdev_get_gpio_in_named(ipi[i], "OBS_INPUTS", channel[j].bit));
++        }
++    }
++    memory_region_init_io(counter, OBJECT(s), &zcu102_counter_ops, s, "iou-scntr", 8);
++    memory_region_add_subregion(get_system_memory(), 0xff250000, counter);
++}
++
  static void zcu102_modify_dtb(const struct arm_boot_info *binfo, void *fdt)
-@@ -239,6 +295,8 @@
+ {
+     XlnxZCU102 *s = container_of(binfo, XlnxZCU102, binfo);
+@@ -239,6 +345,11 @@
          sysbus_connect_irq(SYS_BUS_DEVICE(&s->soc.qspi), i + 1, cs_line);
      }
  
 +    zcu102_create_npus(s, machine);
++    if (machine->smp.cpus > XLNX_ZYNQMP_NUM_APU_CPUS) {
++        zcu102_create_ipi(s);
++    }
 +
      /* TODO create and connect IDE devices for ide_drive_get() */
  
      s->binfo.ram_size = ram_size;
-@@ -246,6 +304,9 @@
+@@ -246,6 +357,9 @@
      s->binfo.modify_dtb = zcu102_modify_dtb;
      s->binfo.psci_conduit = QEMU_PSCI_CONDUIT_SMC;
      arm_load_kernel(s->soc.boot_cpu_ptr, machine, &s->binfo);
@@ -342,7 +404,7 @@ LGPL-2.1-or-later, accel/tcg/tcg-accel-ops-rr.c and tcg-accel-ops-icount.c MIT.
  }
  
  static void xlnx_zcu102_machine_instance_init(Object *obj)
-@@ -283,6 +344,9 @@
+@@ -283,6 +397,9 @@
      mc->auto_create_sdcard = true;
  
      machine_add_audiodev_property(mc);
@@ -420,3 +482,24 @@ LGPL-2.1-or-later, accel/tcg/tcg-accel-ops-rr.c and tcg-accel-ops-icount.c MIT.
          sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->timer[i].irq);
      }
  }
+--- a/target/arm/ptw.c
++++ b/target/arm/ptw.c
+@@ -2896,6 +2896,18 @@
+             /* execute never */
+             if (xn) {
+                 result->f.prot &= ~PAGE_EXEC;
++            }
++
++            /* npu_cop: for plugins, in the format of MAIR_EL1. The Cortex-R5 does not cache shareable memory. */
++            if (!arm_feature(env, ARM_FEATURE_M)) {
++                uint32_t dracr = env->pmsav7.dracr[n];
++                uint32_t tex = extract32(dracr, 3, 3), cb = extract32(dracr, 0, 2);
++
++                if (tex == 2 || (tex == 0 && cb < 2)) {
++                    result->cacheattrs.attrs = tex || cb ? 0x04 : 0x00;     /* device, strongly ordered */
++                } else {
++                    result->cacheattrs.attrs = cb && !extract32(dracr, 2, 1) ? 0xff : 0x44;
++                }
+             }
+         }
+     }

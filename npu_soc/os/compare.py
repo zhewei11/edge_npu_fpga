@@ -6,6 +6,8 @@ compare.py models   [--npu 8x8|4x16x16]    every model of scripts/models.txt on 
 compare.py realtime [--npu ..]             1 kHz: timer and network, alone and next to other work
 compare.py test                            a little of everything on every system, for a change of the driver
 compare.py together                        Linux with the vision NPU and FreeRTOS on the Cortex-R5 with the control NPU, at the same time
+compare.py linktest                        the same two with the link between them (docs/npu_link.md): what happens when one side fails
+compare.py link                            how fast the link is: 60 pictures per second on Linux, 1 kHz on the Cortex-R5
 compare.py table NAME                      only the tables, from the logs of the last run
 --systems, --jobs: which and how many at a time"""
 import argparse, concurrent.futures, pathlib, re, subprocess, sys, time
@@ -16,9 +18,9 @@ SYSTEMS = ["linux", "linux-rt", "freertos-a53", "freertos-r5"]
 TITLE = {"linux": "Linux, A53", "linux-rt": "Linux RT, A53", "freertos-a53": "FreeRTOS, A53", "freertos-r5": "FreeRTOS, R5"}
 
 
-def run(system, npu, name, script, settings=()):
+def run(system, npu, name, script, settings=(), options=()):
     t = time.time()
-    p = subprocess.run([sys.executable, str(HERE / "run.py"), system, script, "-n", name, "--npu", npu, *(x for s in settings for x in ("--set", s))], capture_output=True, text=True)
+    p = subprocess.run([sys.executable, str(HERE / "run.py"), system, script, "-n", name, "--npu", npu, *(x for s in settings for x in ("--set", s)), *options], capture_output=True, text=True)
     ok = p.returncode == 0
     print(f"{'ok  ' if ok else 'FAIL'} {system} {npu} {name}, {time.time() - t:.0f} s" + ("" if ok else "\n" + "\n".join((p.stdout + p.stderr).splitlines()[-12:])), flush=True)
     return ok
@@ -102,9 +104,47 @@ def together_table(systems):
                 print("  " + l[:210])
 
 
+SERVE = " / serve dstcn_causal 1000"
+
+
+def linktest_jobs(systems):
+    faults = "link attach,link flood 100,link garbage 50,link stale,link stall 5000,link restart,link kill 20,link reload,link targets 60 60,link quit" + SERVE
+    for s in ("both", "both-rt"):
+        if s.replace("both", "linux") in systems:
+            yield s, "8x8", "link_faults", faults, ("COUNTER_HZ=99990000",)
+            yield s, "8x8", "link_panic", "link attach,link crash" + SERVE + " 200", (), ("--crash",)
+
+
+def link_jobs(systems):
+    net = next(n for n in ("hand_landmark_lite_int8", "mobilenet_v3_small_224") if model(n, False))        # the first one is not in the repository
+    for s in ("both", "both-rt"):
+        for load in (0, 1):
+            if s.replace("both", "linux") in systems:
+                yield s, "4x16x16", f"link_{load}", f"load {load},link attach,link ping 300,link vision {net} 60 60,link quit" + SERVE, ("NPU_RT=1",)
+    for name, options in {"link_memory": (), "link_memory_slow": ("--time", "r5_nc_load=600")}.items():         # both sides only wait for each other; then the usual loop
+        yield "both", "8x8", name, "link echo 1000,link attach,link targets 60 60,link quit / echo 1001,serve dstcn_causal 1000", (), options
+
+
+def link_table(systems):
+    rows = [("command: until it is executed", "  until the step that executes it"), ("  then until the program has the answer", "  from there until this program has the answer"),
+            ("picture: until its target is sent", "  from the picture until its target is sent"), ("  until the firmware has taken it", "  from the time stamp until the firmware takes it"),
+            ("R5, per step: link and setpoints", "r5:   link and setpoints"), ("  whole step", "r5:   step, start to end"), ("  wake-up", "r5:   wake-up after the timer"),
+            ("one line there and back", "link: one line there and back, both sides only wait for it")]
+    for s, npu, name, *_ in link_jobs(systems):
+        t = log(s, npu, name)
+        print(f"\n{s} {npu} {name}, us:" + f"{'median':>20s}{'99%':>10s}{'max':>10s}")
+        for title, start in rows:
+            m = re.search("^" + re.escape(start) + SPREAD, t, re.M)
+            if m:
+                print(f"  {title:40s}{m.group(4):>10s}{m.group(5):>10s}{m.group(7):>10s}")
+        for l in t.splitlines():
+            if re.match(r"link: (vision|\d+ of|targets)|r5: serve \S+ at|done|r5: done|cache", l):
+                print("  " + l[:230])
+
+
 def main():
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    a.add_argument("what", choices=["models", "realtime", "together", "test", "table"]), a.add_argument("name", nargs="?")
+    a.add_argument("what", choices=["models", "realtime", "together", "linktest", "link", "test", "table"]), a.add_argument("name", nargs="?")
     a.add_argument("--npu", default="8x8"), a.add_argument("--jobs", type=int, default=4), a.add_argument("--systems", default=",".join(SYSTEMS))
     a.add_argument("--only", default="", help="models whose name contains this"), a.add_argument("--samples", type=int, default=300)
     o = a.parse_args()
@@ -120,6 +160,13 @@ def main():
         ok = all_of(together_jobs(systems), o.jobs)
     if o.what == "together" or o.name == "together":
         together_table(systems)
+    if o.what == "linktest":
+        ok = all_of(linktest_jobs(systems), o.jobs)
+        print("THE LINK PASSES" if ok else "FAILED")
+    if o.what == "link":
+        ok = all_of(link_jobs(systems), o.jobs)
+    if o.what == "link" or o.name == "link":
+        link_table(systems)
     if o.what == "realtime":
         ok = all_of(realtime_jobs(o.npu, systems, o.samples), o.jobs)
     if o.what == "realtime" or o.name == "realtime":

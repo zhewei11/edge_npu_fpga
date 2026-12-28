@@ -132,7 +132,7 @@ In addition, the weights of the control network should stay in the on-chip buffe
 | | Slow thinking | Fast action |
 |---|---|---|
 | NPU | Four 16×16 | One 8×8 |
-| Processor | Cortex-A53 + Linux | Cortex-R5 + FreeRTOS, which avoids Linux's jitter. Both firmwares are written; see [npu_firmware.md](npu_firmware.md) for the comparison |
+| Processor | Cortex-A53 + Linux | Cortex-R5 + FreeRTOS, which avoids Linux's jitter. Both firmwares are written, see [npu_firmware.md](npu_firmware.md) for the comparison, and so is the link that carries the targets to the 1 kHz loop, see [npu_link.md](npu_link.md) |
 | Work | Hand tracking, QP, ECG | Time-series network, control, sending commands |
 | Time used | 4.3/16.7 ms, or 12.1/16.7 ms when finding the hand again | 0.14–0.31/1 ms |
 | LUT / BRAM / DSP of the ZCU102 | 53% / 49% / 51% | 7% / 17% / 4% |

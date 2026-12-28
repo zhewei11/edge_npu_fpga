@@ -14,9 +14,9 @@ void *os_npu_memory(size_t bytes);                              /* memory the NP
 size_t os_npu_memory_mark(size_t back_to);                      /* with 0: how much is in use; else: give everything above this mark back */
 const void *os_package(size_t *bytes);                          /* script and models (run.py) */
 int os_package_reachable(void);                                 /* 1: the NPU can read the package where it is, 0: files have to be copied */
-/* Calls job(arg, k) for k = 0 .. n - 1 at start + k * period, from a task with the highest priority; late[k] = how much later it began, ns.
- * An activation that has been missed is made up for at once. Returns when all are done. */
-int os_periodic(uint32_t period_ns, uint32_t n, void (*job)(void *arg, uint32_t k), void *arg, uint32_t *late);
+/* Calls job(arg, k, late) for k = 0, 1 .. at start + k * period, from a task with the highest priority, until it returns 0; late: how much later it began, ns.
+ * An activation that has been missed is made up for at once. */
+int os_periodic(uint32_t period_ns, int (*job)(void *arg, uint32_t k, uint32_t late), void *arg);
 void os_load(int on);                                           /* other work: tasks of lower priority that use memory and the kernel */
 const char *os_name(void);
 extern uint64_t os_run_ns, os_cache_ns;                         /* time spent in cop_run() so far: the NPU's, and waiting for it; a part of it: cache maintenance */

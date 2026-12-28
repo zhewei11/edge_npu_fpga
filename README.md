@@ -11,7 +11,7 @@ There are three designs:
 | **X-HEEP + NVDLA** | A RISC-V MCU with NVIDIA's open-source accelerator, running MTCNN face detection | ZCU104 | `hw/`, `sw/`, `tools/`, `configs/` | [second half of this page](#x-heep--nvdla-version), [spec_evaluation.md](docs/spec_evaluation.md) |
 
 > **Status (2026-12-27): all three designs have been verified in simulation only.** Vivado/Quartus synthesis, real clock speeds and tests on a board have not been done yet.
-> The Linux and FreeRTOS firmware for `npu_cop` is written and has run on a simulated ZCU102 ([comparison](docs/npu_firmware.md)).
+> The Linux and FreeRTOS firmware for `npu_cop` is written and has run on a simulated ZCU102 ([comparison](docs/npu_firmware.md)), and so is the [link between the two](docs/npu_link.md).
 > Resource figures are Yosys estimates. Times for `npu_cop` assume a 100 MHz clock.
 
 ## Current results (`npu_cop`)
@@ -61,6 +61,7 @@ make npu-cop-models    # run 39 models on npu_cop (about 4 minutes)
 make npu-stream        # time-series models, inference step by step in real time (about 1 minute)
 make os-deps os-build  # Linux and FreeRTOS firmware, and the QEMU that simulates the ZCU102 (needs Docker, downloads about 0.7 GB)
 make os-test           # models and the 1 kHz loop on four systems (about 1 minute)
+make os-link           # Linux sends targets to the 1 kHz loop on the Cortex-R5; what happens when one side fails
 ```
 
 The X-HEEP + NVDLA version starts with `make deps`; see the [second half](#quick-start).
@@ -73,7 +74,7 @@ You need macOS (arm64) or Linux x86-64, Verilator 5 and Python 3.12. Resource es
 npu_soc/rtl/cop/        RTL of the standalone NPU (npu_cop); the top level is npu_cop.v
 npu_soc/rtl/            RTL of the NPU in the LiteX SoC
 npu_soc/sw/             driver, NPU operators, firmware, streaming inference, language models
-npu_soc/os/             Linux driver, FreeRTOS firmware, simulated ZCU102, comparison of the two
+npu_soc/os/             Linux drivers, FreeRTOS firmware, the link between them, simulated ZCU102
 npu_soc/sim/            random tests, model tests, simulation of the whole SoC and of two NPUs
 npu_soc/model/          generates, converts and analyzes models
 npu_soc/apps/           joint mapping, ECG data processing and training
@@ -95,6 +96,7 @@ docs/                   documents
 |---|---|
 | [npu_coprocessor.md](docs/npu_coprocessor.md) | The standalone NPU: architecture, parameters, registers, driver, verification, and the plan for connecting it to a ZCU102 |
 | [npu_firmware.md](docs/npu_firmware.md) | Linux and RTOS firmware compared: model run times, 1 kHz real-time behavior, both running together |
+| [npu_link.md](docs/npu_link.md) | How a program on Linux and the 1 kHz loop on the Cortex-R5 exchange targets, commands and states, and what happens when one side fails |
 | [npu_applications.md](docs/npu_applications.md) | Hand tracking, joint mapping, a 1 kHz time-series network, ECG |
 | [npu_realtime.md](docs/npu_realtime.md) | Real-time processing of time-series models such as TCNs |
 | [npu_utilization.md](docs/npu_utilization.md) | MAC utilization, and a comparison with Eyeriss v2 |

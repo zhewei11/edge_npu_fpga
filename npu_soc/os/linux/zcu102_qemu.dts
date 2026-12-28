@@ -26,7 +26,9 @@
 		#address-cells = <2>;
 		#size-cells = <2>;
 		ranges;
-		rpu@60000000 { reg = <0 0x60000000 0 0x20000000>; no-map; };	/* firmware of the Cortex-R5, its models and NPU buffers: freertos/bsp.h */
+		r5@60000000 { reg = <0 0x60000000 0 0x7f00000>, <0 0x68000000 0 0x17f00000>; no-map; };	/* firmware of the Cortex-R5, its models and NPU buffers: freertos/bsp.h */
+		r5_link: r5-link@67f00000 { reg = <0 0x67f00000 0 0x100000>; no-map; };
+		pmu@7ff00000 { reg = <0 0x7ff00000 0 0x100000>; no-map; };
 	};
 	uart_clk: clock-100m { compatible = "fixed-clock"; #clock-cells = <0>; clock-frequency = <100000000>; };
 	axi {
@@ -48,6 +50,9 @@
 			clocks = <&uart_clk>, <&uart_clk>;
 			clock-names = "uart_clk", "pclk";
 		};
+#ifdef WITH_R5			/* r5_link.dtso; QEMU has these registers only if there are Cortex-R5s */
+		r5-link@ff340000 { compatible = "edge-npu,r5-link"; reg = <0 0xff340000 0 0x1000>; interrupts = <0 29 4>; memory-region = <&r5_link>; };
+#endif
 		npu0: npu@a0000000 { compatible = "edge-npu,npu-cop"; reg = <0 0xa0000000 0 0x1000>; interrupts = <0 89 4>; clocks = <&uart_clk>; dma-coherent; };
 		npu1: npu@a0010000 { compatible = "edge-npu,npu-cop"; reg = <0 0xa0010000 0 0x1000>; interrupts = <0 90 4>; clocks = <&uart_clk>; dma-coherent; status = "disabled"; };
 	};

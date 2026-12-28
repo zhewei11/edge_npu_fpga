@@ -2,15 +2,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """Runs the application (app/app.cc) on one operating system, on a simulated ZCU102 whose NPU is the RTL.
 
-run.py SYSTEM SCRIPT [-n NAME] [--npu 8x8|4x16x16] [--set KEY=VALUE ...] [--time KEY=VALUE ...] [--latency CYCLES] [--trace]
+run.py SYSTEM SCRIPT [-n NAME] [--npu 8x8|4x16x16] [--set KEY=VALUE ...] [--time KEY=VALUE ...] [--latency CYCLES] [--trace] [--crash]
   SYSTEM  linux          Linux with voluntary preemption, Cortex-A53       linux-rt   the same with PREEMPT_RT
           freertos-a53   FreeRTOS on one Cortex-A53                       freertos-r5   FreeRTOS on one Cortex-R5F
           both, both-rt  Linux on the Cortex-A53 with NPU 0, at the same time FreeRTOS on a Cortex-R5F with NPU 1 (8 x 8)
   SCRIPT  a file of scripts/, or commands separated by commas:  "memory,null 100,model kws_ds_cnn 5";  both: "<Linux> / <FreeRTOS>"
-  --set   settings of os_linux.c (NPU_CPU=3, NPU_POLL_US=20 ...), CMDLINE=... for the kernel, DTB=... for another device tree
+  --set   settings of os_linux.c (NPU_CPU=3, NPU_POLL_US=20 ...), CMDLINE=... for the kernel, DTB=... for another device tree, KERNEL=debug,
+          COUNTER_HZ=99990000: what the processor says about its system counter; a real ZCU102 says this, here it is 100000000
   --time  parameters of the time model (qemu/timing.c), e.g. a53_dram=150    --latency  of the DRAM for the NPU, default 40 cycles
+  --crash both: Linux is expected to stop with a kernel panic, and the firmware to go on until it ends by itself
 The log is build/os/run/<SYSTEM>.<NPU>.<NAME>.log; the exit code is 0 if every result was right."""
-import argparse, contextlib, fcntl, os, pathlib, struct, subprocess, sys, time
+import argparse, contextlib, fcntl, os, pathlib, struct, subprocess, sys, threading, time
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 NPU, OS, HERE = ROOT / "build/npu", ROOT / "build/os", ROOT / "npu_soc/os"
 SIZES = {"8x8": "n8c1r8k512w10x8b4", "4x16x16": "n16c4r16k256w9x16b4"}
@@ -65,11 +67,11 @@ def commands(script):
 
 def files(lines):
     need = {}
-    for word, name, *_ in (l.split() for l in lines if len(l.split()) > 2):
-        if word == "model":
+    for word, name, *_ in (l.removeprefix("link ").split() for l in lines if len(l.split()) > 2):
+        if word in ("model", "vision"):
             m = model(name)
             need |= {f"{name}.tflite": m, f"{name}.in": m.with_suffix(".in"), f"{name}.crc": reference(name)}
-        if word == "loop":
+        if word in ("loop", "serve"):
             d = stream(name)
             need |= {f"{name}.stream": d / "net.stream", f"{name}.ref": d / "reference.bin", f"{name}.in": model(name).with_suffix(".in")}
     return need
@@ -113,12 +115,13 @@ def qemu(system, tag, base, package, settings, times, trace, latency, package_r5
     if package_r5:
         machine += f",npu1={OS}/rtl/{SIZES['8x8']}.so,rpu=on"
     if not system.startswith("freertos"):
-        k = OS / "linux" / ("rt" if system.endswith("-rt") else "voluntary")
-        pathlib.Path(f"{base}.initrd").write_bytes(initramfs([("init", 0o100755, (OS / "app/linux/npu_app").read_bytes()), ("npu_cop_drv.ko", 0o100644, (k / "npu_cop_drv.ko").read_bytes()),
+        k = OS / "linux" / settings.pop("KERNEL", "rt" if system.endswith("-rt") else "voluntary")
+        modules = ["npu_cop_drv.ko"] + ["r5_link_drv.ko"] * bool(package_r5)
+        pathlib.Path(f"{base}.initrd").write_bytes(initramfs([("init", 0o100755, (OS / "app/linux/npu_app").read_bytes()), *((m, 0o100644, (k / m).read_bytes()) for m in modules),
                                                              ("npu.pack", 0o100644, package), ("dev", 0o40755, b"")]))
-        line = "console=ttyPS0,115200 quiet panic=-1 rdinit=/init cma=128M " + settings.pop("CMDLINE", "")
-        dtb = settings.pop("DTB", "zcu102_qemu.dtb")
-        cmd += ["-M", machine, "-smp", "6" if package_r5 else "4", "-global", "cortex-a53-arm-cpu.cntfrq=100000000", "-kernel", str(k / "Image"), "-dtb", str(k / dtb), "-initrd", f"{base}.initrd",
+        line = f"console=ttyPS0,115200 quiet panic={settings.pop('PANIC', -1)} rdinit=/init cma=128M " + settings.pop("CMDLINE", "")
+        dtb = settings.pop("DTB", "zcu102_qemu_r5.dtb" if package_r5 else "zcu102_qemu.dtb")
+        cmd += ["-M", machine, "-smp", "6" if package_r5 else "4", "-global", f"cortex-a53-arm-cpu.cntfrq={settings.pop('COUNTER_HZ', 100000000)}", "-kernel", str(k / "Image"), "-dtb", str(k / dtb), "-initrd", f"{base}.initrd",
                 "-append", " ".join([line, *(f"{a}={b}" for a, b in settings.items())])]
         if package_r5:
             return cmd + firmware("r5", package_r5, base) + ["-serial", "stdio", "-serial", f"file:{base}.r5"]
@@ -130,11 +133,21 @@ def qemu(system, tag, base, package, settings, times, trace, latency, package_r5
     return cmd + ["-serial", "stdio"]
 
 
+def end_with(p, console):                                       # stops the board when the firmware has ended, or after two minutes
+    for _ in range(1200):
+        if p.poll() is not None:
+            return
+        if console.exists() and "\ndone, " in console.read_text(errors="replace"):
+            break
+        time.sleep(0.1)
+    p.terminate()
+
+
 def main():
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     a.add_argument("system", choices=["linux", "linux-rt", "freertos-a53", "freertos-r5", "both", "both-rt"]), a.add_argument("script")
     a.add_argument("-n", "--name"), a.add_argument("--npu", default="8x8", choices=SIZES), a.add_argument("--trace", action="store_true"), a.add_argument("--latency", type=int, default=40)
-    a.add_argument("--set", action="append", default=[]), a.add_argument("--time", action="append", default=[]), a.add_argument("--show", action="store_true", help="only write the files and print the command")
+    a.add_argument("--set", action="append", default=[]), a.add_argument("--time", action="append", default=[]), a.add_argument("--show", action="store_true", help="only write the files and print the command"), a.add_argument("--crash", action="store_true")
     o = a.parse_args()
     script, _, script_r5 = o.script.partition(" / ")
     if bool(script_r5) != o.system.startswith("both"):
@@ -142,18 +155,24 @@ def main():
     name = o.name or pathlib.Path(script).stem.split(",")[0].replace(" ", "_")
     base = OS / "run" / f"{o.system}.{o.npu}.{name}"
     base.parent.mkdir(parents=True, exist_ok=True)
-    cmd = qemu(o.system, SIZES[o.npu], base, pack(commands(script)), dict(s.split("=", 1) for s in o.set), o.time, o.trace, o.latency, pack(commands(script_r5), 1) if script_r5 else None)
+    settings = dict(s.split("=", 1) for s in o.set) | ({"PANIC": 0} if o.crash else {})
+    cmd = qemu(o.system, SIZES[o.npu], base, pack(commands(script)), settings, o.time, o.trace, o.latency, pack(commands(script_r5), 1) if script_r5 else None)
     if o.show:
         return print(" ".join(cmd))
     t = time.time()
+    pathlib.Path(f"{base}.r5").unlink(missing_ok=True)
     with open(f"{base}.log", "w") as log:
         p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         ok = False
+        if o.crash:
+            threading.Thread(target=end_with, args=(p, pathlib.Path(f"{base}.r5")), daemon=True).start()
         for raw in p.stdout:
             text = raw.decode(errors="replace").replace("\r", "")
             log.write(text), log.flush()
             sys.stdout.write(text), sys.stdout.flush()
-            if text.startswith("done, "):
+            if o.crash and "Kernel panic" in text:
+                ok = True
+            if text.startswith("done, ") and not o.crash:
                 ok = text.startswith("done, 0 failures")
                 if o.system.startswith("freertos"):            # Linux turns the computer off
                     p.terminate()

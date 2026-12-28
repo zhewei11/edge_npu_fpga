@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: GPL-2.0-only OR Apache-2.0
+// For a system in which Linux runs next to the firmware of a Cortex-R5F (npu_soc/os/freertos): the memory that Linux must not touch, and the link between
+// the two (r5_link_drv.c). Reserved memory works only if the boot loader applies this overlay before Linux starts.
+/dts-v1/;
+/plugin/;
+&{/} {
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+		r5@60000000 { reg = <0x0 0x60000000 0x0 0x7f00000>, <0x0 0x68000000 0x0 0x17f00000>; no-map; };	/* firmware, its models and NPU buffers */
+		r5_link: r5-link@67f00000 { reg = <0x0 0x67f00000 0x0 0x100000>; no-map; };
+		pmu@7ff00000 { reg = <0x0 0x7ff00000 0x0 0x100000>; no-map; };	/* the firmware of the platform management unit needs it; some boards' trees have this node already */
+	};
+};
+&{/axi} {
+	#address-cells = <2>;
+	#size-cells = <2>;
+	r5-link@ff340000 {			/* channel 7 of the inter-processor interrupts ("PL 0"): Linux and its boot firmware do not use it */
+		compatible = "edge-npu,r5-link";
+		reg = <0x0 0xff340000 0x0 0x1000>;
+		interrupt-parent = <&gic>;
+		interrupts = <0 29 4>;
+		memory-region = <&r5_link>;
+	};
+};
+&uart1 { status = "disabled"; };		/* the console of the firmware */
+&ttc0 { status = "disabled"; };			/* its timers. A tree made from a Vivado design may give them to Linux */
+&ttc1 { status = "disabled"; };

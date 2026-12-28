@@ -8,7 +8,7 @@ This version makes the NPU an independent unit in the same way as NVDLA: it has 
 - **The problem with the largest effect on speed:** five valid shapes silently fell back to the CPU. As a result EEGNet, a common network for 12-lead ECG, ran almost entirely on the CPU (item 18). The NPU now runs all five.
 - Results for the other models did not change, and their speed is the same or slightly better.
 
-**Not done yet:** Vivado synthesis, real clock speed, tests on a board. The Linux and FreeRTOS firmware is written and has run the same models on a simulated ZCU102 (2026-12-27); see [npu_firmware.md](npu_firmware.md) for the comparison.
+**Not done yet:** Vivado synthesis, real clock speed, tests on a board. The Linux and FreeRTOS firmware is written and has run the same models on a simulated ZCU102 (2026-12-27); see [npu_firmware.md](npu_firmware.md) for the comparison and [npu_link.md](npu_link.md) for the data exchange between the two.
 
 | Version | Contents |
 |---|---|
@@ -455,7 +455,7 @@ The HPC column follows an example that AMD tested on a ZCU102. We have not tried
 
 [npu_applications.md](npu_applications.md) recommends a second NPU for 1 kHz control, driven by the R5.
 
-- **Memory:** the program is about 416 KB (including TFLite Micro and the operators for all test models), and the static data of the NPU driver is 291 KB. Both are in DDR. FreeRTOS, interrupt handling, the streaming inference engine and their stacks are in TCM (about 29 KB), so other work cannot push them out of the cache.
+- **Memory:** the program is about 416 KB (including TFLite Micro and the operators for all test models), and the static data of the NPU driver is 291 KB. Both are in DDR. FreeRTOS, interrupt handling, the streaming inference engine and their stacks are in TCM (about 33 KB), so other work cannot push them out of the cache.
 - **Cache:** the R5's cache is not kept coherent with the NPU automatically. The firmware cleans and invalidates it according to the contents of each list. A real-time loop in which every hop is the same only needs this for its input and output, which takes about 1 µs.
 - **Clock:** the R5 uses the processor's cycle counter to measure time. The counter may stop while the processor sleeps (`wfi`), so it does not sleep when idle. At startup the counter is checked against the timer interrupt, and the firmware stops if they do not agree.
 
@@ -466,11 +466,10 @@ Now that the NPU is standalone, beamforming can become **another** unit of the s
 ## 11. Next steps
 
 1. Synthesize for the ZCU102 with Vivado to confirm the clock speed and resources.
-2. Let Linux and the Cortex-R5 exchange data (shared memory plus inter-processor interrupts), see [npu_firmware.md](npu_firmware.md) section 8.
-3. At present only the jobs within one operator are merged. Neighboring operators that do not need the CPU could also share a list, which would reduce the interrupts of transformers further.
-4. Extend on-chip data between layers to concatenation, average pooling and streaming inference of time series.
-5. Raise the DRAM bandwidth with a wider AXI port or a second one.
-6. Move softmax and layer normalization into hardware.
+2. At present only the jobs within one operator are merged. Neighboring operators that do not need the CPU could also share a list, which would reduce the interrupts of transformers further.
+3. Extend on-chip data between layers to concatenation, average pooling and streaming inference of time series.
+4. Raise the DRAM bandwidth with a wider AXI port or a second one.
+5. Move softmax and layer normalization into hardware.
 
 ## Files
 

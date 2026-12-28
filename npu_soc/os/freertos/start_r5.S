@@ -114,6 +114,9 @@ mpu_map:                                        /* a later region wins. attribut
   region 0x00000000, 32, 0x13, 0x05             /* registers, programmable logic: no instructions */
   region 0x00000000, 18, 0x03, 0x08             /* tightly coupled memory */
   region 0x60000000, 29, 0x03, 0x0b             /* DRAM */
-  .rept 13
+  region 0x67f00000, 20, 0x13, 0x0c             /* shared with Linux (BSP_LINK): neither cache sees the other one, so not cacheable, and shareable for the barriers */
+  region 0x67f80000, 19, 0x15, 0x0c             /* the half that Linux writes: read-only */
+  region 0x7ff00000, 20, 0x10, 0x0c             /* the memory of the PMU firmware: no access */
+  .rept 10
   .word 0, 0, 0
   .endr
